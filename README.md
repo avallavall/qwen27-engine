@@ -250,6 +250,7 @@ in the variable named by `envKey`). To let Qwen Code choose the reasoning effort
 | Prompt cache (GPU) | `build\test_cache.exe <model.gguf> <token file>` |
 | Vision encoder vs llama.cpp | `build\test_vision.exe <mmproj.gguf> compare bench\out\vision` (reference: `bench\build-llama-vision.bat`) |
 | Server, end to end | start the server with a key, then `python bench\test_server.py` (`BENCH_KEY`, `BENCH_URL`) |
+| Prompt cache with a small RAM budget | `python bench\test_cache_budget.py build\q27_server.exe <model.gguf>` (starts its own servers on port 8081) |
 | Image answers | `python bench\vision_answers.py` |
 | Prompts and tool calls vs llama.cpp | `bench\build\llama_chat.exe <server log dir>` (`bench\build-llama-chat.bat`) |
 | Real Qwen Code session | `python bench\qwen_session.py --yolo` (Qwen Code then approves every tool call by itself: any command, any file) |

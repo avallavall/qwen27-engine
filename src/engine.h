@@ -120,7 +120,7 @@ class Engine {
   void prefill_with_ckpts(Job& j, const GenRequest& R, int from);
   void load_image(const ImageSpan& im);  // encode it (unless it is the one in the decoder) and hand it to the decoder
   void add_ckpt(int pos);
-  void swap_out_live();
+  void swap_out_live(size_t held = 0);
   std::shared_ptr<HostState> new_state();
   size_t ram_used() const;
   void make_room(size_t bytes);

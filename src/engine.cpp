@@ -197,12 +197,19 @@ void Engine::add_ckpt(int pos) {
   std::sort(live_.ckpts.begin(), live_.ckpts.end(), [](const Ckpt& a, const Ckpt& b) { return a.pos < b.pos; });
 }
 
-// Copy the live sequence to host RAM: KV rows, the state at its end, its checkpoints (shared).
-void Engine::swap_out_live() {
+// Copy the live sequence to host RAM: KV rows, the state at its end, its checkpoints (shared). `held`: host bytes the
+// caller holds outside swapped_ (a sequence taken out to be loaded), counted against the budget.
+// make_room can drop swapped sequences and live checkpoints: callers must not keep iterators or indexes into them.
+void Engine::swap_out_live(size_t held) {
   const int L = (int)live_.toks.size();
-  const size_t kvb = kv_tok_bytes_ * (size_t)L;
-  make_room(kvb * ncards_ + sbytes_ * ncards_);
-  if (ram_used() + kvb * ncards_ + sbytes_ * ncards_ > (opt_.cache_ram_mb << 20)) {
+  const size_t kvb = kv_tok_bytes_ * (size_t)L, need = kvb * ncards_ + sbytes_ * ncards_ + held;
+  // larger than the whole budget: do not empty the cache for a copy that cannot fit
+  if (need > (opt_.cache_ram_mb << 20)) {
+    log("cache: sequence of %d tokens is larger than the RAM budget, not saved", L);
+    return;
+  }
+  make_room(need);
+  if (ram_used() + need > (opt_.cache_ram_mb << 20)) {
     log("cache: sequence of %d tokens does not fit the RAM budget, not saved", L);
     return;
   }
@@ -259,10 +266,14 @@ int Engine::prepare(const std::vector<int>& P) {
     if (ci >= 0 && it->ckpts[ci].pos > reuse_sw) { reuse_sw = it->ckpts[ci].pos; best = it; ci_sw = ci; }
   }
   if (best != swapped_.end() && reuse_sw > reuse_live) {
-    if (L >= opt_.min_swap_tokens) swap_out_live();
-    const auto t0 = clk::now();
+    // Take the sequence out of the list first: swap_out_live can drop swapped sequences to make room, and `best`
+    // would then point to a freed list node (heap corruption, seen when a ~150k-token sequence filled the budget).
     Seq s = std::move(*best);
     swapped_.erase(best);
+    size_t held = 0;
+    for (const auto& v : s.kv) held += v.size();
+    if (L >= opt_.min_swap_tokens) swap_out_live(held);
+    const auto t0 = clk::now();
     std::vector<const uint8_t*> ptr;
     for (auto& v : s.kv) ptr.push_back(v.data());
     dec_.kv_from_host(ptr, 0, (int)s.toks.size());  // whole block: the host layout is per head, [toks.size()] rows
@@ -276,10 +287,13 @@ int Engine::prepare(const std::vector<int>& P) {
     return reuse_sw;
   }
   if (reuse_live < L) {
+    // Hold the restart state: swap_out_live can drop live checkpoints to make room, ci_live among them.
+    const Ckpt restart = ci_live >= 0 ? live_.ckpts[ci_live] : Ckpt{0, nullptr};
     if (L >= opt_.min_swap_tokens && 2 * (size_t)reuse_live < (size_t)L) swap_out_live();
-    if (reuse_live > 0) dec_.state_load(live_.ckpts[ci_live].st->card, reuse_live);
+    if (reuse_live > 0) dec_.state_load(restart.st->card, reuse_live);
     live_.toks.resize(reuse_live);
     while (!live_.ckpts.empty() && live_.ckpts.back().pos > reuse_live) live_.ckpts.pop_back();
+    if (reuse_live > 0 && (live_.ckpts.empty() || live_.ckpts.back().pos != reuse_live)) live_.ckpts.push_back(restart);
     log("cache: prefix %d of %d live tokens matches, restart at %d", ml, L, reuse_live);
   }
   if (reuse_live == 0) {
