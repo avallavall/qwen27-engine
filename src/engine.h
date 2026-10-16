@@ -22,6 +22,7 @@
 
 #include "chat_parser.h"
 #include "chat_template.h"
+#include "lookup.h"
 #include "model.h"
 #include "tokenizer.h"
 #include "vision.h"
@@ -87,6 +88,11 @@ struct EngineOptions {
   int ckpt_every = 16384;      // extra checkpoint every this many prompt tokens
   int max_ckpts = 8;           // per sequence
   int min_swap_tokens = 1024;  // smaller live sequences are not copied to RAM
+  // Prompt lookup drafts: a step uses them instead of the MTP drafts when the end of the sequence matches an earlier
+  // place for at least this many tokens (NgramLookup match length). 0 = off (default): on 24 recorded agent prompts
+  // (q27_gen ... replay, 2026-10-16) no setting was faster, because the MTP drafts already copy repeated text well
+  // (docs/PERFORMANCE.md).
+  int lookup_min = 0;
 };
 
 class Engine {
@@ -139,6 +145,8 @@ class Engine {
   bool img_loaded_ = false;
   uint64_t img_hash_ = 0;
   Seq live_;
+  NgramLookup look_;  // index of live_.toks (+ the pending token while generating); synced at each request
+  void sync_lookup();
   std::list<Seq> swapped_;
   std::vector<HostState*> free_;  // released host states, reused by new_state
   uint64_t clock_ = 0;

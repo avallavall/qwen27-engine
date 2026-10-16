@@ -385,6 +385,17 @@ __global__ void k_prep_verify(St* st, int* dtok, int* dpos) {
   dtok[0] = st->s; dtok[1] = st->d[0]; dtok[2] = st->d[1]; dtok[3] = st->d[2];
   *dpos = st->P;
 }
+// Prompt lookup drafts (from the host): they are fixed by the earlier tokens, so each draft row is one-hot.
+__global__ void k_set_look(St* st, CandRow* qc, const int* look) {
+  pdl_wait();
+  pdl_trigger();
+  for (int j = 0; j < 3; j++) {
+    st->d[j] = look[j];
+    qc[j].n = 1;
+    qc[j].id[0] = look[j];
+    qc[j].p[0] = 1.f;
+  }
+}
 // Q27_ACCEPT=token: llama.cpp's token-by-token acceptance rule; default: block verification.
 bool accept_block_on() {
   static const bool v = [] { const char* e = getenv("Q27_ACCEPT"); return !(e && strcmp(e, "token") == 0); }();
@@ -495,7 +506,10 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
     R.st = alloc<DState>(R, 1);
     R.pc = alloc<CandRow>(R, 4);
     R.qc = alloc<CandRow>(R, kDrafts);
+    R.dlook = alloc<int>(R, kDrafts);
     CK(cudaHostAlloc(&R.hin, (kMaxT + 1) * sizeof(int), cudaHostAllocDefault));
+    CK(cudaHostAlloc(&R.hlook, kDrafts * sizeof(int), cudaHostAllocDefault));
+    memset(R.hlook, 0, kDrafts * sizeof(int));
   }
   CK(cudaHostAlloc(&emit_host_, 8 * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
   memset(emit_host_, 0, 8 * sizeof(int));
@@ -579,6 +593,7 @@ Decoder::~Decoder() {
     for (auto& g : R.graph) if (g) cudaGraphExecDestroy(g);
     for (void* p : R.allocs) cudaFree(p);
     if (R.hin) cudaFreeHost(R.hin);
+    if (R.hlook) cudaFreeHost(R.hlook);
     if (R.s) cudaStreamDestroy(R.s);
     if (R.s2) cudaStreamDestroy(R.s2);
     if (R.ev_fork) cudaEventDestroy(R.ev_fork);
@@ -877,11 +892,20 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
       candidates(ri, R.logits, 1, false, R.pc, ix, with_sums);
       sample_tokens(R.pc, 1, &st->s, sp_.seed, &st->counter, 200, s);
       launch_k(k_first, 1, 1, 0, s, st, R.dtok, R.dpos, host_emit);
-      drafts();
       launch_k(k_finish, 1, 1, 0, s, st);
       break;
     }
-    case kStep: {
+    // A step drafts first (MTP passes, or the lookup tokens from the host), so the host can choose the drafts of
+    // each step after it has seen the tokens of the step before. Drafts and acceptance share the RNG counter of
+    // the step with different salts (independent draws).
+    case kStep: case kLook: {
+      if (kind == kStep) drafts();
+      else {
+        ph_ = "L.";
+        CK(cudaMemcpyAsync(R.dlook, R.hlook, kDrafts * sizeof(int), cudaMemcpyHostToDevice, s));
+        launch_k(k_set_look, 1, 1, 0, s, st, R.qc, R.dlook);
+        mk(ri, "set");
+      }
       launch_k(k_prep_verify, 1, 1, 0, s, st, R.dtok, R.dpos);
       ph_ = "V.";
       forward(ri, 4, true, false, ix, with_sums);
@@ -894,7 +918,6 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
       ph_ = "C.";
       mtp_forward(ri, 4, false, ix, with_sums);
       launch_k(k_advance, 1, 1, 0, s, st, R.dtok, R.dpos);
-      drafts();
       launch_k(k_finish, 1, 1, 0, s, st);
       ph_ = "";
       mk(ri, "end");
@@ -934,7 +957,7 @@ void Decoder::warmup() {
 void Decoder::run(Kind k) {
   if (!warm_) warmup();
   GapProf& gp = gapprof();
-  const bool gap = gp.on && k == kStep && r_.size() <= 2;
+  const bool gap = gp.on && (k == kStep || k == kLook) && r_.size() <= 2;
   std::chrono::steady_clock::time_point tw0, tw1;
   if (gap) {
     tw0 = std::chrono::steady_clock::now();
@@ -982,7 +1005,7 @@ void Decoder::run(Kind k) {
     gp.have_last = true;
   }
   if (ar_err_ && *ar_err_) throw std::runtime_error("cross-card exchange timed out");
-  if (prof::on() && k == kStep)
+  if (prof::on() && (k == kStep || k == kLook))
     for (auto& R : r_) { CK(cudaSetDevice(R.sh->dev)); prof::collect(R.prof_a[k], R.prof_b[k]); }
 }
 static bool branches() {
@@ -1051,7 +1074,7 @@ int Decoder::start(const SampleParams& sp, int rng_start) {
                     sp.draft_top_k == sp_.draft_top_k && sp.seed == sp_.seed;
   if (!same) {  // sampling parameters are baked into the captured graphs
     for (auto& R : r_)
-      for (Kind k : {kFirst, kStep})
+      for (Kind k : {kFirst, kStep, kLook})
         if (R.graph[k]) { CK(cudaSetDevice(R.sh->dev)); CK(cudaGraphExecDestroy(R.graph[k])); R.graph[k] = nullptr; }
     sp_ = sp;
   }
@@ -1131,9 +1154,14 @@ void Decoder::draft_info(float* top1, float* pdraw) {
   }
 }
 
-int Decoder::spec_step(int* out) {
+int Decoder::spec_step(int* out, const int* look) {
   if (hpos_ + 2 * kMaxT > n_ctx_) throw std::runtime_error("context full");
-  run(kStep);
+  if (look) {
+    const int V = m_.hp().vocab;
+    for (auto& R : r_)
+      for (int j = 0; j < kDrafts; j++) R.hlook[j] = look[j] >= 0 && look[j] < V ? look[j] : 0;
+  }
+  run(look ? kLook : kStep);
   const int n = emit_host_[0];
   for (int i = 0; i < n; i++) out[i] = emit_host_[1 + i];
   hpos_ += n;

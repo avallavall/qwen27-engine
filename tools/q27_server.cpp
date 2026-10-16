@@ -46,6 +46,8 @@ struct Options {
   int img_min = 1024, img_max = 4096;  // image token limits (llama-server --image-min-tokens / max)
   // MTP draft vocabulary: "N" = first N ids of data\draft_vocab.bin, "file[:N]", or "0" = full vocabulary
   std::string draft_vocab = std::to_string(kDraftVocabDefault);
+  // prompt lookup drafts: minimum match length (EngineOptions::lookup_min), 0 = off; Q27_LOOKUP_MIN sets the default
+  int lookup_min = EngineOptions{}.lookup_min;
 };
 
 struct HttpError : std::runtime_error {
@@ -677,8 +679,9 @@ void usage() {
           "       [--temp 1.0] [--top-p 0.95] [--top-k 20] [--min-p 0.0] [--chat-template-kwargs JSON]\n"
           "       [--reasoning-effort xhigh|medium|low] [--cache-ram MB] [--alias NAME] [--log-dir DIR]\n"
           "       [--mmproj mmproj.gguf] [--image-min-tokens 1024] [--image-max-tokens 4096]\n"
-          "       [--draft-vocab N | file[:N] | 0]   (MTP draft vocabulary; default the first %d ids of data/draft_vocab.bin)\n",
-          kDraftVocabDefault);
+          "       [--draft-vocab N | file[:N] | 0]   (MTP draft vocabulary; default the first %d ids of data/draft_vocab.bin)\n"
+          "       [--lookup-min N]   (prompt lookup drafts when N or more tokens repeat; default %d, 0 = off)\n",
+          kDraftVocabDefault, EngineOptions{}.lookup_min);
 }
 
 }  // namespace
@@ -686,6 +689,7 @@ void usage() {
 int main(int argc, char** argv) try {
   Options o;
   if (const char* k = getenv("Q27_API_KEY")) o.api_key = k;
+  if (const char* k = getenv("Q27_LOOKUP_MIN")) o.lookup_min = std::max(0, atoi(k));
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -711,6 +715,7 @@ int main(int argc, char** argv) try {
     else if (a == "--image-min-tokens") o.img_min = std::stoi(next());
     else if (a == "--image-max-tokens") o.img_max = std::stoi(next());
     else if (a == "--draft-vocab") o.draft_vocab = next();
+    else if (a == "--lookup-min") o.lookup_min = std::max(0, std::stoi(next()));
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else throw std::runtime_error("unknown option " + a);
   }
@@ -763,10 +768,15 @@ int main(int argc, char** argv) try {
     dec.begin(p, o.sp);
     int out[4];
     for (int i = 0; i < 3; i++) dec.spec_step(out);
+    if (o.lookup_min > 0) {
+      const int look[Decoder::kDrafts] = {p[0], p[1], p[2]};
+      dec.spec_step(out, look);
+    }
     dec.reset();
   }
   EngineOptions eo;
   eo.cache_ram_mb = o.cache_ram_mb;
+  eo.lookup_min = o.lookup_min;
   // the image encoder goes on the last card (card 1: card 0 drives the desktop), after the decoder took its context
   std::unique_ptr<VisionEncoder> venc;
   if (!o.mmproj.empty()) venc = std::make_unique<VisionEncoder>(o.mmproj, o.devices.back());
@@ -777,9 +787,9 @@ int main(int argc, char** argv) try {
   http.set_write_timeout(600, 0);
   http.set_keep_alive_timeout(30);
   srv.routes(http);
-  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d, KV %s, %d card(s); listening on http://%s:%d%s\n",
-          std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, q8 ? "q8_0" : "f16", (int)o.devices.size(),
-          o.host.c_str(), o.port, o.api_key.empty() ? "" : " (API key required)");
+  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d, KV %s, %d card(s), lookup min %d; listening on "
+          "http://%s:%d%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, q8 ? "q8_0" : "f16",
+          (int)o.devices.size(), o.lookup_min, o.host.c_str(), o.port, o.api_key.empty() ? "" : " (API key required)");
   if (!http.listen(o.host, o.port)) {
     fprintf(stderr, "error: cannot listen on %s:%d\n", o.host.c_str(), o.port);
     return 1;

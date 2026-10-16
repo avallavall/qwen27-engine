@@ -364,6 +364,17 @@ void Engine::prefill_with_ckpts(Job& j, const GenRequest& R, int from) {
   if (!R.rope.empty()) dec_.set_rope_delta(n - (R.rope[3 * (size_t)(n - 1)] + 1));
 }
 
+// Bring the lookup index to live_.toks: cut it back to the common prefix, then add the rest.
+void Engine::sync_lookup() {
+  const std::vector<int>& a = look_.tokens();
+  const std::vector<int>& b = live_.toks;
+  size_t k = 0;
+  const size_t m = std::min(a.size(), b.size());
+  while (k < m && a[k] == b[k]) k++;
+  look_.truncate((int)k);
+  look_.push(b.data() + k, (int)(b.size() - k));
+}
+
 void Engine::run(Job& j) {
   GenRequest& R = j.req;
   if (j.cancel) return;
@@ -382,7 +393,7 @@ void Engine::run(Job& j) {
     const auto t1 = clk::now();
 
     StreamParser parser(tok_, R.thinking, R.tools);
-    int n_gen = 0, draft_n = 0, draft_acc = 0;
+    int n_gen = 0, draft_n = 0, draft_acc = 0, look_n = 0, look_acc = 0;
     std::string finish = "length", raw;
     std::vector<int> gen_ids;
     const int max_gen = R.max_tokens < 0 ? capacity() : R.max_tokens;
@@ -410,6 +421,10 @@ void Engine::run(Job& j) {
     if (max_gen > 0) {
       pending = dec_.start(R.sp, R.rng_start);
       stop = consume(pending);
+      if (opt_.lookup_min > 0) {
+        sync_lookup();
+        look_.push(pending);
+      }
     } else {
       stop = true;
     }
@@ -417,12 +432,25 @@ void Engine::run(Job& j) {
       if (j.cancel) { finish = "cancel"; break; }
       if (dec_.position() + 2 * Decoder::kMaxT + 1 > dec_.n_ctx()) { finish = "length"; break; }
       int out[Decoder::kMaxT];
-      const int k = dec_.spec_step(out);
+      // drafts: prompt lookup when the end of the sequence (live_.toks + pending) repeats an earlier place long
+      // enough, else the MTP head
+      int look[Decoder::kDrafts];
+      bool use_look = false;
+      if (opt_.lookup_min > 0) {
+        const LookupHit h = look_.propose(look, Decoder::kDrafts);
+        if (h.n > 0 && h.match >= opt_.lookup_min) {
+          use_look = true;
+          for (int i = h.n; i < Decoder::kDrafts; i++) look[i] = look[h.n - 1];
+        }
+      }
+      const int k = dec_.spec_step(out, use_look ? look : nullptr);
       draft_n += Decoder::kDrafts;
       draft_acc += k - 1;
+      if (use_look) { look_n++; look_acc += k - 1; }
       int used = k;
       for (int i = 0; i < k; i++)
         if (consume(out[i])) { used = i + 1; stop = true; break; }
+      if (opt_.lookup_min > 0) look_.push(out, used);
       if (used < k) dec_.keep_from_last_step(used);
       live_.toks.push_back(pending);
       for (int i = 0; i + 1 < used; i++) live_.toks.push_back(out[i]);
@@ -459,6 +487,10 @@ void Engine::run(Job& j) {
     if (draft_n > 0) {
       e.timings["draft_n"] = draft_n;
       e.timings["draft_n_accepted"] = draft_acc;
+      if (opt_.lookup_min > 0) {  // own fields: steps that used prompt lookup drafts, their accepted drafts
+        e.timings["lookup_steps"] = look_n;
+        e.timings["lookup_accepted"] = look_acc;
+      }
     }
     e.usage = ojson{
         {"completion_tokens", n_gen},
@@ -466,9 +498,10 @@ void Engine::run(Job& j) {
         {"total_tokens", n + n_gen},
         {"prompt_tokens_details", ojson{{"cached_tokens", reuse}}},
     };
-    log("%s prompt %d (cached %d) %.0f ms %.0f t/s | gen %d %.0f ms %.1f t/s, drafts %d/%d | %s | ctx %d", R.tag.c_str(),
-        n, reuse, pms, pms > 0 ? 1e3 * pn / pms : 0.0, n_gen, gms, gms > 0 ? 1e3 * n_gen / gms : 0.0, draft_acc,
-        draft_n, finish.c_str(), dec_.position());
+    log("%s prompt %d (cached %d) %.0f ms %.0f t/s | gen %d %.0f ms %.1f t/s, drafts %d/%d (lookup steps %d, %d/%d) | %s "
+        "| ctx %d", R.tag.c_str(), n, reuse, pms, pms > 0 ? 1e3 * pn / pms : 0.0, n_gen, gms,
+        gms > 0 ? 1e3 * n_gen / gms : 0.0, draft_acc, draft_n, look_n, look_acc, look_n * Decoder::kDrafts,
+        finish.c_str(), dec_.position());
     j.push(std::move(e));
   } catch (const std::exception& ex) {
     log("%s error: %s", R.tag.c_str(), ex.what());

@@ -92,7 +92,9 @@ flowchart LR
 - **Speculative decoding on the GPU.** The model's own MTP head (re-quantized to Q4_K at load, so drafting is
   cheaper) drafts 3 tokens. One 4-token pass verifies them with block verification, an exact rule that accepts at
   least as many drafts as the usual token-by-token rule. Sampling and the acceptance test run on the GPU, and each
-  step is one CUDA graph per card. A step emits about 3 tokens.
+  step is one CUDA graph per card. A step emits about 3 tokens. An option (`--lookup-min`, off by default) drafts by
+  copying what followed an earlier repeat of the last tokens (prompt lookup); on recorded agent prompts it was not
+  faster, because the MTP drafts already copy repeated text well.
 - **Own kernels for the model's quant types.** Decode GEMVs read the 10 quantization types of the GGUF at 85-90%
   of the memory bandwidth. Prompt GEMMs and prompt attention use int8 tensor cores.
 - **Prompt reading in batches of 2048 tokens.** Each batch is split in two halves, so the link traffic of one
@@ -195,7 +197,8 @@ go to `q27_server` unchanged, for example `-- --cache-ram 4096`.
 
 `build\q27_server.exe --help` lists the server options: `--temp`, `--top-p`, `--top-k`, `--min-p`,
 `--chat-template-kwargs JSON`, `--cache-ram MB`, `--image-min-tokens` (default 1024), `--image-max-tokens` (4096),
-`--draft-vocab N|file[:N]|0` and `--alias`.
+`--draft-vocab N|file[:N]|0`, `--lookup-min N` (prompt lookup drafts after a repeat of N tokens; default `0` = off)
+and `--alias`.
 
 ## API
 
@@ -245,7 +248,7 @@ in the variable named by `envKey`). To let Qwen Code choose the reasoning effort
 | Chat template vs jinja2 | `python tools\gen_template_fixtures.py`, then `build\test_template.exe bench\out\template_fixtures.json` |
 | Tool-call parser | `build\test_parser.exe <model.gguf>` |
 | Cross-card sum, fused kernels | `build\test_ar.exe`, `build\test_fused.exe` |
-| Draft acceptance rules keep the target distribution | `build\test_accept.exe` (Monte Carlo, chi-square; a broken rule must fail) |
+| Draft acceptance rules keep the target distribution | `build\test_accept.exe` (Monte Carlo, chi-square; MTP, prompt lookup and mixed drafts; a broken rule must fail) |
 | MTP re-quantization to Q4_K | `build\test_requant.exe <model> blk.64.ffn_down.weight q4_k out.bin`, then `python tools\check_requant.py <model> blk.64.ffn_down.weight q4_k out.bin` |
 | Prompt cache (GPU) | `build\test_cache.exe <model.gguf> <token file>` |
 | Vision encoder vs llama.cpp | `build\test_vision.exe <mmproj.gguf> compare bench\out\vision` (reference: `bench\build-llama-vision.bat`) |
@@ -256,6 +259,8 @@ in the variable named by `envKey`). To let Qwen Code choose the reasoning effort
 | Real Qwen Code session | `python bench\qwen_session.py --yolo` (Qwen Code then approves every tool call by itself: any command, any file) |
 | Speed | `build\q27_gen.exe <model> <token file> 0,1 1000,30000,100000,150000 400 depth 2`, `python bench\mide-tps.py`, `python bench\compare.py` |
 | Speed, A/B of settings | `python bench\ab.py 2 "a=Q27_X=0" "b=Q27_X=1"` |
+| Prompt lookup, offline (CPU) | `python bench\lookup_data.py <samples.jsonl>` (Qwen Code chat histories), `build\lookup_sim.exe <model> <samples.jsonl> <prefix>`, `python bench\lookup_policy.py <prefix>` |
+| Prompt lookup, engine | `build\q27_gen.exe <model> <prompts.bin> 0,1 24 512 replay 2 0,8,12,16` (prompts from `lookup_sim <model> <samples.jsonl> <prefix> 16 0 <prompts.bin> 24 4000 24000`) |
 | Time per kernel group | `set Q27_PROF=1`, then `build\q27_gen.exe ... sample` |
 
 On Linux the tools have the same names in `build/`. The commands above are the Windows form.

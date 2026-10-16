@@ -129,17 +129,19 @@ class Decoder {
   // Read n tokens at positions position() .. position()+n-1 into the target and MTP caches. The last
   // passes have one token, so afterwards the logits of the last token are in row 0.
   void feed(const int* tokens, int n);
-  // Sample the token after the fed ones (it goes to position(), not yet in the caches) and the first
-  // drafts. Returns that token.
+  // Sample the token after the fed ones (it goes to position(), not yet in the caches). Returns that token.
   // rng_start: first value of the random-number counter (a new value per request gives new random draws
   // without recapturing the graphs, which have the seed baked in).
   int start(const SampleParams& sp, int rng_start = 0);
   // reset + prefill(prompt) + start.
   int begin(const std::vector<int>& prompt, const SampleParams& sp);
-  // One speculative step (verify 4, accept, MTP catch-up, 3 drafts). Writes the emitted tokens
-  // (1..4) to out and returns how many. The last emitted token is pending (not in the caches yet).
-  int spec_step(int* out);
-  // Debug (draft statistics): for the drafts of the next step, the top-1 probability of each draft row and the
+  // One speculative step (3 drafts, verify 4, accept, MTP catch-up). Writes the emitted tokens (1..4) to out and
+  // returns how many. The last emitted token is pending (not in the caches yet).
+  // look = null: the MTP head drafts. look = 3 token ids (prompt lookup, see lookup.h): those are the drafts, with a
+  // one-hot draft distribution, and the MTP draft passes are skipped. Both keep the target distribution exactly
+  // (the drafts depend only on earlier tokens).
+  int spec_step(int* out, const int* look = nullptr);
+  // Debug (draft statistics): for the drafts of the last step, the top-1 probability of each draft row and the
   // draft probability of the drawn token (card 0's copy).
   void draft_info(float* top1, float* pdraw);
   int n_ctx() const { return n_ctx_; }
@@ -205,7 +207,7 @@ class Decoder {
     int emit[4];
     int counter;    // RNG counter
   };
-  enum Kind { kT1 = 0, kT4, kM1, kM4, kFirst, kStep, kKinds };
+  enum Kind { kT1 = 0, kT4, kM1, kM4, kFirst, kStep, kLook, kKinds };
   struct Rank {
     const Shard* sh = nullptr;
     cudaStream_t s = nullptr;
@@ -224,6 +226,8 @@ class Decoder {
     int* dplane;       // device: GDN state plane to read
     int* ddelta;       // device: rope delta (cache row - position)
     int* hin;          // pinned host staging: tokens [kMaxT], pos
+    int* hlook;        // pinned host staging: lookup drafts [kDrafts] (spec_step with look)
+    int* dlook;        // device copy of hlook
     int* dstep;        // device: exchanges counter (one per graph)
     DState* st;        // device: speculative state
     CandRow* pc;       // device: target candidates [4]

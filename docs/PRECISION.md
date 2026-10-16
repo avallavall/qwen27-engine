@@ -33,6 +33,7 @@ where the benchmark against llama.cpp is not like for like.
 | Speculative decoding | **block verification**, exact: the output distribution is unchanged | token-by-token rejection rule | none on the distribution | `Q27_ACCEPT=token` |
 | MTP block (drafter only) | **re-quantized from Q6_K to Q4_K** at load | Q6_K | none on the output; 0.3-1.1% fewer accepted drafts | `Q27_MTP_TYPE=q6_k` |
 | Draft vocabulary | drafts propose only the 32k most frequent tokens | all tokens | none on the output; only on speed | `--draft-vocab 0` |
+| Prompt lookup drafts (option, off by default) | with `--lookup-min N`, after a repeat of N+ tokens the drafts copy the earlier text (one-hot draft rows) | MTP drafts only | none on the output; only on speed | `--lookup-min 0` (default) |
 | Sampling options | `top_k` at most 20; no repetition, presence or frequency penalties | all samplers | a request outside these limits behaves differently | none |
 
 Bold entries depart from what llama.cpp did in the benchmark. The rest is the same in both engines.
@@ -178,6 +179,11 @@ feedback) and was dropped.
   simulated steps on synthetic distributions, the frequency of every emitted 3- or 4-token sequence matches the
   target probability (chi-square below the limit), and a deliberately wrong rule fails by a factor of 2,500 or more.
   Speculative decoding changes only the speed.
+- Prompt lookup drafts (when the end of the sequence repeats an earlier part) are fixed by the earlier tokens, so
+  their draft rows are one-hot (q = 1 for the copied token). The same rules apply unchanged. `test_accept` also runs
+  with such drafts, and with a per-step mix of lookup and MTP drafts as the server uses: both rules pass, and the
+  wrong rule fails. `q27_gen ... greedy` checks the engine end to end: greedy speculative decoding with lookup drafts
+  gives the same tokens as plain decoding.
 - The engine re-quantizes the MTP block from Q6_K to Q4_K (7.5% weight error relative to the Q6_K values, checked
   with `tools\check_requant.py`). Only the drafts use it, so it changes which tokens are proposed, not the output.
 - With greedy decoding, speculative and plain decoding give the same tokens until the first position where the

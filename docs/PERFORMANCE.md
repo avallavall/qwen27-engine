@@ -252,6 +252,34 @@ Measured and not done:
 | MTP block in IQ4_XS | faster drafts, but -3% accepted drafts on code: Q4_K is better |
 | Partial sums written from inside the GEMV | not built: the write is half of the link time, and many small PCIe writes would waste most of the link |
 
+### Prompt lookup drafts (2026-10-16): built, off by default
+
+Prompt lookup (`src/lookup.*`, `--lookup-min N`) drafts by copying the tokens that followed an earlier place where
+the end of the sequence already appeared. A lookup step skips the 3 MTP draft passes (about 1.5 ms of a 22.5 ms
+step). The drafts come first in each step now, so the host chooses MTP or lookup per step; MTP-only steps did not
+change (`bench\ab.py`, old and new build: 21.06 and 21.05 ms per step).
+
+- **Offline, 5,885 recorded Qwen Code turns** (6.4 M output tokens; `bench\lookup_data.py`, `build\lookup_sim.exe`,
+  `bench\lookup_policy.py`). 23% of the output is tool calls, and 58% of those tokens follow a repeat of 8+ tokens;
+  in the reasoning text (73% of the output) it is 9%. After a repeat of 16-31 tokens the next 3 tokens are right
+  79% of the time.
+- **Engine, 24 recorded agent prompts of 4k-24k tokens** (`q27_gen ... replay`, 2 runs x up to 512 tokens per
+  setting, log `bench\out\replay_lookup.log`): no measurable gain.
+
+| Lookup minimum match | tok/s | ms per step | tokens per step | steps with lookup drafts |
+|---|---|---|---|---|
+| off | 131.5 | 22.49 | 2.958 | 0% |
+| 8 | 130.4 | 22.34 | 2.913 | 9.8% |
+| 12 | 129.0 | 22.42 | 2.891 | 5.0% |
+| 16 | 130.4 | 22.51 | 2.936 | 4.9% |
+
+The reason is in the same run: at the MTP steps where a lookup draft was available, the MTP drafts already gave
+3.4-3.6 tokens per step, as many as the lookup drafts would have given (tokens per step, MTP / lookup, by match
+length: 6-7: 3.50 / 3.13; 8-11: 3.65 / 3.20; 12-15: 3.47 / 3.24; 16-31: 3.52 / 3.48; 32-64: 3.41 / 3.53). The
+MTP head copies text well. With 3 drafts per step the copy can win at most one token per step. A real gain needs
+longer lookup drafts: verify passes of 8 rows, estimated at +4-6% on agent work (`bench\lookup_policy.py` with the
+measured MTP behavior), which needs 8-column GEMVs, 8 GDN state planes and wider sums, sampling and acceptance.
+
 ## What a faster PCIe link would give
 
 The test rig runs each card at PCIe 3.0 x4. Estimates from the time split above:

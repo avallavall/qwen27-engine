@@ -538,3 +538,19 @@ Head-to-head at 180,224 context with a quiet desktop, llama.cpp measured again (
   load-order fix (13.1 s to /health in the run, before the fix).
 - Changes, kernel timers, Nsight Compute findings and what was measured and not done: HANDOFF section H and
   [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+### Prompt lookup drafts (2026-10-16)
+
+Prompt lookup (`src/lookup.*`, server option `--lookup-min N`, default off): when the end of the sequence repeats an
+earlier place for N+ tokens, the step's 3 drafts copy what followed it and the MTP draft passes are skipped. Drafts now
+come first in each step (MTP or lookup, chosen by the host per step); MTP-only steps are unchanged (`bench\ab.py`, old
+and new build: 21.06 / 21.05 ms per step). Checks: `test_accept` (lookup and mixed drafts), `q27_gen ... greedy` (the
+same tokens as plain decoding with lookup drafts), `test_cache`, `bench\test_server.py`, `bench\vision_answers.py`,
+`bench\test_cache_budget.py`: all pass.
+
+- Offline (CPU), 5,885 recorded Qwen Code turns, 6.4 M output tokens: tool calls are 23% of the output and 58% of
+  their tokens follow a repeat of 8+ tokens (reasoning text: 9%).
+- Engine, 24 recorded agent prompts (`q27_gen ... replay 2 0,8,12,16`, `bench\out\replay_lookup.log`): 131.5 tok/s
+  off, 129.0-130.4 with lookup (noise). At the MTP steps where a lookup draft existed, MTP gave 3.4-3.6 tokens per
+  step, as many as lookup would have. Default stays off. A real gain needs 8-row verify passes (estimate +4-6% on
+  agent work). Details: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

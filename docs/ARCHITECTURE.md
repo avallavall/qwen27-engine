@@ -72,21 +72,36 @@ Each card keeps the same residual stream. After every sum both cards hold the sa
 
 ## Decode step
 
-Decoding uses the model's MTP head for speculative decoding. One step verifies three draft tokens and drafts the
-next three. A step emits 1 to 4 tokens, about 3 on average.
+Decoding is speculative. One step drafts three tokens and verifies them in one pass. The drafts come from the
+model's MTP head, or (option, off by default) from prompt lookup when the end of the sequence repeats an earlier part
+of it. A step emits 1 to 4 tokens, about 3 on average.
 
 ```mermaid
 flowchart TD
+    H["Host: lookup in the token history<br/>(--lookup-min N: match of N+ tokens?)"]
+    D["<b>3 MTP drafts</b>, one after the other<br/>MTP block + draft head over a 32k-token subset"]
+    L["<b>3 lookup drafts</b><br/>the tokens that followed the match"]
     V["<b>Verify pass</b><br/>4 tokens: the last emitted token + 3 drafts<br/>64 layers, 128 cross-card sums,<br/>output layer over the full vocabulary"]
     S["<b>Sampling and acceptance</b> (GPU)<br/>top-k per vocabulary half, candidate exchange,<br/>top-p / min-p / temperature, block verification"]
     C["<b>MTP catch-up</b><br/>the accepted rows enter the MTP KV cache"]
-    D["<b>3 drafts</b>, one after the other<br/>MTP block + draft head over a 32k-token subset"]
-    H["Host reads the emitted tokens"]
-    V --> S --> C --> D --> H
+    R["Host reads the emitted tokens"]
+    H -- no --> D --> V
+    H -- yes --> L --> V
+    V --> S --> C --> R
 ```
 
 - **One CUDA graph per step and card.** The whole step, including sampling and the acceptance test, runs on the
-  GPU. The host launches the graph, waits, and reads 1-4 tokens.
+  GPU. The host launches the graph, waits, and reads 1-4 tokens. There are two step graphs: one with the MTP
+  drafts and one with the lookup drafts. The drafts come first in the step, so the host can choose the kind of
+  each step after it has read the tokens of the step before.
+- **Prompt lookup drafts** (`src/lookup.*`). The host keeps an index of every 3-gram of the sequence (prompt and
+  generated tokens). Before each step it looks up the last 3 tokens, checks up to 16 earlier places, and takes the
+  place whose match with the end of the sequence reaches furthest back (up to 64 tokens). When that match is at
+  least `--lookup-min` tokens long, the 3 tokens that followed it are the drafts and the MTP draft passes are
+  skipped. A lookup draft is fixed by the earlier tokens, so its draft row is one-hot (q = 1) and the same
+  acceptance rule stays exact. It is off by default: on recorded agent prompts the MTP drafts already gave as many
+  tokens per step on repeated text, so no setting was faster (docs/PERFORMANCE.md). It is kept as the base for
+  longer lookup drafts, which need verify passes of more than 4 rows.
 - **Acceptance.** Block verification (Sun et al., "Block Verification Accelerates Speculative Decoding", ICLR 2025):
   the three drafts are judged together. A weight P_i = min(P_{i-1} p_i/q_i, 1) follows the chain, and the longest
   prefix passes with a probability derived from the residual mass max(P_i p - q, 0) of the next position. The next
@@ -288,6 +303,7 @@ for tests and comparisons.
 | `Q27_EMBD_HOST` | off | `1` keeps one token embedding table in mapped host memory instead of a copy per card |
 | `Q27_STAGE_HIT` | on | `0` always restores checkpoints from host memory |
 | `Q27_DRAFT_VOCAB` | none | tools only: draft vocabulary file and size, e.g. `data\draft_vocab.bin:32768` (the server uses `--draft-vocab`) |
+| `Q27_LOOKUP_MIN` | 0 (off) | server: default of `--lookup-min`, the shortest match that makes a step use prompt lookup drafts; `0` = MTP drafts only |
 | `Q27_PROF` | off | `1` adds GPU time stamps; `q27_gen` prints the time per kernel group |
 | `Q27_SUMPROF`, `Q27_GAPPROF` | off | `1` prints the phase times of the cross-card sums / the host time per decode step when the decoder ends |
 | `Q27_DRAFTLOG` | none | `q27_gen ... accept` only: writes the drafts' probabilities and the tokens emitted per step to a file |
