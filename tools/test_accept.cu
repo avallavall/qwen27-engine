@@ -3,6 +3,8 @@
 // the target drops tokens for others (like top-p). Each sample runs speculative rounds of 3 drafts until L tokens
 // are emitted. The frequency of every L-token sequence must match its exact target probability: chi-square over the
 // V^L cells, and the largest |z|. A deliberately wrong rule ("broken") must fail, to show the test can see an error.
+// The drafts come from the draft distribution (MTP), from a fixed function of the prefix with a one-hot draft row
+// (prompt lookup), or from either one chosen per round by the prefix (the server's mix).
 // Usage: test_accept [samples=2000000] [V=5] [L=3]
 #include <algorithm>
 #include <cmath>
@@ -66,9 +68,24 @@ CandRow draft(const std::vector<int>& ctx) {
   return c;
 }
 
+// Prompt lookup stand-in: a token fixed by the prefix (half the time the target's most likely one, so both accepts
+// and rejects happen), drafted with probability 1.
+CandRow lookup(const std::vector<int>& ctx) {
+  const uint64_t h = ctx_hash(ctx, 3);
+  int x = (int)(h % (uint64_t)V);
+  if (h % 2 == 0) {
+    const CandRow t = target(ctx);
+    for (int k = 0; k < t.n; k++) if (t.p[k] > cand_p(t, x)) x = t.id[k];
+  }
+  CandRow c{};
+  c.n = 1; c.id[0] = x; c.p[0] = 1.f;
+  return c;
+}
+
 struct Result { double chi2, max_z, tok_per_round; int worst; double worst_e; long worst_o; };
 
-Result run(int rule, long samples, uint64_t seed) {  // rule 0 = token, 1 = block, 2 = broken block
+// rule 0 = token, 1 = block, 2 = broken block; src 0 = MTP drafts, 1 = lookup drafts, 2 = per round by the prefix
+Result run(int rule, int src, long samples, uint64_t seed) {
   int cells = 1;
   for (int i = 0; i < L; i++) cells *= V;
   std::vector<long> hist(cells, 0);
@@ -82,8 +99,9 @@ Result run(int rule, long samples, uint64_t seed) {  // rule 0 = token, 1 = bloc
       int d[ND];
       CandRow pc[ND + 1], qc[ND];
       std::vector<int> ctx = out;
+      const bool look = src == 1 || (src == 2 && ctx_hash(ctx, 4) % 2 == 0);
       for (int i = 0; i < ND; i++) {
-        qc[i] = draft(ctx);
+        qc[i] = look ? lookup(ctx) : draft(ctx);
         d[i] = cand_draw(qc[i], uni(gen));
         pc[i] = target(ctx);
         ctx.push_back(d[i]);
@@ -131,16 +149,19 @@ int main(int argc, char** argv) {
   const double df = cells - 1, limit = df + 5 * sqrt(2 * df);
   printf("V=%d L=%d, %ld samples, %d cells, chi-square limit %.0f (df %.0f)\n", V, L, samples, cells, limit, df);
   const char* names[3] = {"token", "block", "broken"};
+  const char* srcs[3] = {"mtp", "lookup", "mixed"};
   int fails = 0;
-  for (int rule = 0; rule < 3; rule++) {
-    const uint64_t seed0 = getenv("ACCEPT_SEED") ? strtoull(getenv("ACCEPT_SEED"), nullptr, 10) : 12345;
-    const Result r = run(rule, samples, seed0 + rule);
-    const bool ok = r.chi2 < limit;
-    printf("  %-6s  tokens per round %.4f  chi-square %.1f  max |z| %.2f  %s\n", names[rule], r.tok_per_round, r.chi2,
-           r.max_z, rule == 2 ? (ok ? "NOT DETECTED (test too weak)" : "detected (expected)") : (ok ? "PASS" : "FAIL"));
-    if (getenv("ACCEPT_WORST")) printf("          worst cell %d: expected %.1f, observed %ld\n", r.worst, r.worst_e, r.worst_o);
-    if ((rule < 2) != ok) fails++;
-  }
+  for (int src = 0; src < 3; src++)
+    for (int rule = 0; rule < 3; rule++) {
+      const uint64_t seed0 = getenv("ACCEPT_SEED") ? strtoull(getenv("ACCEPT_SEED"), nullptr, 10) : 12345;
+      const Result r = run(rule, src, samples, seed0 + rule + 10 * src);
+      const bool ok = r.chi2 < limit;
+      printf("  %-6s %-6s  tokens per round %.4f  chi-square %.1f  max |z| %.2f  %s\n", names[rule], srcs[src],
+             r.tok_per_round, r.chi2, r.max_z,
+             rule == 2 ? (ok ? "NOT DETECTED (test too weak)" : "detected (expected)") : (ok ? "PASS" : "FAIL"));
+      if (getenv("ACCEPT_WORST")) printf("          worst cell %d: expected %.1f, observed %ld\n", r.worst, r.worst_e, r.worst_o);
+      if ((rule < 2) != ok) fails++;
+    }
   printf(fails ? "FAILED\n" : "ALL PASS\n");
   return fails ? 1 : 0;
 }

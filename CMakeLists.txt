@@ -111,7 +111,7 @@ target_link_libraries(q27_server PRIVATE q27core q27text)
 
 # ---- text side: tokenizer and chat template (C++ only), and their tests
 add_library(q27text STATIC src/tokenizer.cpp src/unicode_tables.cpp src/chat_template.cpp src/gguf.cpp
-  src/chat_parser.cpp)
+  src/chat_parser.cpp src/lookup.cpp)
 target_include_directories(q27text PUBLIC src third_party)
 
 add_executable(test_tokenizer tools/test_tokenizer.cpp)
@@ -122,6 +122,9 @@ target_link_libraries(test_template PRIVATE q27text)
 
 add_executable(vocab_freq tools/vocab_freq.cpp)
 target_link_libraries(vocab_freq PRIVATE q27text)
+
+add_executable(lookup_sim tools/lookup_sim.cpp)
+target_link_libraries(lookup_sim PRIVATE q27text)
 
 add_executable(test_parser tools/test_parser.cpp)
 target_link_libraries(test_parser PRIVATE q27text)
