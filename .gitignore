@@ -11,7 +11,7 @@ refs/
 *.nsys-rep
 *.sqlite
 *.ncu-rep
-arranque-q27.log*
+arranque-q27*.log*
 # model files (download separately, see README.md)
 models/
 *.gguf
