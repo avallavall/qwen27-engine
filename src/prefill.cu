@@ -71,8 +71,9 @@ __global__ void __launch_bounds__(256) bf16_pair_gemm_kernel(const __nv_bfloat16
   }
 }
 
-// Same product, split over K for parallelism: grid (M / 64, K / BF2_KS); block = 64 tokens x 48 rows of one K slice,
-// thread = 4 tokens x 3 rows. Partials [K / BF2_KS][M][2N] are added in slice order by bf16_pair_reduce_kernel.
+// Same product, split over K for parallelism: grid (M / 64, K / BF2_KS, 2N / 48); block = 64 tokens x 48 rows of one
+// K slice, thread = 4 tokens x 3 rows. Partials [K / BF2_KS][M][2N] are added in slice order by bf16_pair_reduce_kernel.
+// Two cards: 2N = 48 (one row group). One card: 2N = 96 (two row groups, same sums per row).
 constexpr int BF2_T = 64, BF2_R = 48, BF2_KC = 32, BF2_KS = 512;
 __global__ void __launch_bounds__(256) bf16_pair_splitk_kernel(const __nv_bfloat16* __restrict__ Wa, const __nv_bfloat16* __restrict__ Wb,
                                                                const float* __restrict__ x, float* __restrict__ part, int N, int K,
@@ -81,8 +82,8 @@ __global__ void __launch_bounds__(256) bf16_pair_splitk_kernel(const __nv_bfloat
   pdl_trigger();
   __shared__ __align__(16) float sx[BF2_KC][BF2_T];
   __shared__ float sw[BF2_KC][BF2_R];
-  const int t0 = blockIdx.x * BF2_T, kbeg = blockIdx.y * BF2_KS;
-  const int tid = threadIdx.x, tg = tid & 15, rg = tid >> 4;  // tokens 4tg..4tg+3, rows 3rg..3rg+2
+  const int t0 = blockIdx.x * BF2_T, kbeg = blockIdx.y * BF2_KS, r0 = blockIdx.z * BF2_R;
+  const int tid = threadIdx.x, tg = tid & 15, rg = tid >> 4;  // tokens 4tg..4tg+3, rows r0+3rg..r0+3rg+2
   float acc[4][3];
 #pragma unroll
   for (int i = 0; i < 4; i++) acc[i][0] = acc[i][1] = acc[i][2] = 0.f;
@@ -95,8 +96,8 @@ __global__ void __launch_bounds__(256) bf16_pair_splitk_kernel(const __nv_bfloat
     }
 #pragma unroll
     for (int j = 0; j < BF2_R * BF2_KC / 256; j++) {
-      const int i = tid + j * 256, r = i / BF2_KC, k = i % BF2_KC;
-      sw[k][r] = r < 2 * N ? __bfloat162float(r < N ? Wa[(size_t)r * K + k0 + k] : Wb[(size_t)(r - N) * K + k0 + k]) : 0.f;
+      const int i = tid + j * 256, rl = i / BF2_KC, k = i % BF2_KC, r = r0 + rl;
+      sw[k][rl] = r < 2 * N ? __bfloat162float(r < N ? Wa[(size_t)r * K + k0 + k] : Wb[(size_t)(r - N) * K + k0 + k]) : 0.f;
     }
     __syncthreads();
 #pragma unroll 8
@@ -115,7 +116,7 @@ __global__ void __launch_bounds__(256) bf16_pair_splitk_kernel(const __nv_bfloat
     if (t >= M) continue;
 #pragma unroll
     for (int j = 0; j < 3; j++) {
-      const int r = 3 * rg + j;
+      const int r = r0 + 3 * rg + j;
       if (r < 2 * N) p[(size_t)t * (2 * N) + r] = acc[i][j];
     }
   }
@@ -457,14 +458,15 @@ __global__ void __launch_bounds__(1024) add_norm_rows_kernel(float* __restrict__
 void bf16_pair_gemm(const __nv_bfloat16* Wa, const __nv_bfloat16* Wb, const float* x, float* ya, float* yb, int N, int K, int M,
                     cudaStream_t s) {
   static const bool old = [] { const char* e = getenv("Q27_BF16_OLD"); return e && e[0] == '1'; }();
-  if (!old && 2 * N <= BF2_R && K % BF2_KS == 0) {
+  if (!old && K % BF2_KS == 0) {
     static float* part[16] = {};
     static size_t part_n[16] = {};
     int dev; CK(cudaGetDevice(&dev));
     const int nks = K / BF2_KS;
     const size_t need = (size_t)nks * std::max(M, 2048) * 2 * N;  // sized once for batches up to 2048 rows
     if (need > part_n[dev]) { if (part[dev]) CK(cudaFree(part[dev])); CK(cudaMalloc(&part[dev], need * 4)); part_n[dev] = need; }
-    launch_k(bf16_pair_splitk_kernel, dim3((M + BF2_T - 1) / BF2_T, nks), 256, 0, s, Wa, Wb, x, part[dev], N, K, M);
+    launch_k(bf16_pair_splitk_kernel, dim3((M + BF2_T - 1) / BF2_T, nks, (2 * N + BF2_R - 1) / BF2_R), 256, 0, s, Wa, Wb, x,
+             part[dev], N, K, M);
     launch_k(bf16_pair_reduce_kernel, (M * 2 * N + 255) / 256, 256, 0, s, (const float*)part[dev], nks, ya, yb, N, M);
     return;
   }
