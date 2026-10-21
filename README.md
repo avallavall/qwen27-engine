@@ -111,7 +111,8 @@ full measurement log are in [PLAN.md](PLAN.md).
 
 - Windows 10/11, x64, or Linux x64 (tested under WSL2 with Ubuntu 24.04; see [Limits](#limits)).
 - Two NVIDIA GeForce RTX 50-series cards with 16 GB each (tested: 2x RTX 5060 Ti 16 GB). The code targets sm_120
-  (`120a`) and splits the model over exactly two cards.
+  (`120a`) and splits the model over two cards. One card also works (`--devices 2`): about 60% of the two-card
+  speed and 64k tokens of context at most on a 16 GB card (see [Limits](#limits)).
 - An NVIDIA driver for CUDA 13.4, and the **CUDA Toolkit 13.4**. CUDA 13.2 miscompiles IQ3_S on sm_120 (llama.cpp
   PR #27902), so the build refuses anything older than 13.4.
 - Windows: Visual Studio 2022 (the free Build Tools are enough) with "Desktop development with C++" and "C++ CMake
@@ -189,7 +190,11 @@ start `build\q27_server.exe` (the test tools read it too).
 
 `arranca-q27.ps1` replaces a `llama-server` on port 8080: it listens on all interfaces, reads the API key that
 Qwen Code sends from `~\.qwen\.env` (`QWEN_LOCAL_API_KEY`), asks before it stops a running `llama-server`, and
-checks that the new server answers.
+checks that the new server answers. It puts the main server on the card that drives the screen plus one more card.
+With a third card it also starts a subagent server on port 8082: one card, 64k context, no vision, the same key.
+`-NoSub` starts the main server only. `-Devices "1,0"`, `-SubDevice 2`, `-SubPort` and `-SubCtx` override the
+defaults. Qwen Code sends a subagent there when its model is a second `modelProviders` entry with
+`baseUrl` `http://127.0.0.1:8082/v1` (for `Explore`: `agents.builtin.exploreModel`).
 
 On Linux, `./start-server.sh --api-key <key>` does the same. It takes the same options in lower case (`--port`,
 `--bind`, `--ctx`, `--effort`, `--kv f16`, `--model`, `--mmproj`, `--no-vision`, `--log-dir`). Options after `--`
@@ -286,7 +291,10 @@ llama.cpp link a llama.cpp build (`Q27_LLAMA_BIN`) and its source headers (`Q27_
 - One model file.
 - Linux is tested only under WSL2 (Ubuntu 24.04, 2026-10-07). All tests pass there, and the logits are the same as on
   Windows. WSL runs on the Windows driver, so its speed is not a Linux number. A native Linux install is not tested.
-- Exactly two cards. The split over the cards is fixed.
+- One server uses one or two cards. The split over two cards is fixed. One card (tested 2026-10-21, text only):
+  36 ms per step (two cards: 21 ms), and the context must be set by hand. The automatic size keeps reserves meant
+  for two cards and gives only about 12k tokens. `--ctx 65536` with `Q27_PREFILL_BATCH=512` fits a 16 GB card
+  without a screen (peak 15.6 GB).
 - One request computes at a time; others wait in a queue.
 - No logprobs, grammars, JSON schema output or repetition penalties. `top_k` is at most 20.
 - A trailing assistant message starts a new turn. The engine does not continue it.
