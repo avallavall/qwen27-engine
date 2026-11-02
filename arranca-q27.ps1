@@ -150,10 +150,34 @@ function Start-Q27([string]$nombre, [string[]]$argus, [string]$url, [string]$log
   return $srv
 }
 
+# VRAM in use per card, from nvidia-smi: @{ index = MiB }
+function Get-Vram {
+  $m = @{}
+  nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | ForEach-Object {
+    $c = $_ -split ','
+    $m[[int]$c[0].Trim()] = [int]$c[1].Trim()
+  }
+  return $m
+}
+
+# Compares the cards a server really took (VRAM grew by 1 GB or more since $antes) with the cards it was asked to use.
+# Prints the result and adds it to arranque-q27-cards.log, so every start leaves a record of the layout.
+function Test-Cards([string]$nombre, [hashtable]$antes, [string]$pedidas) {
+  $ahora = Get-Vram
+  $reales = @($ahora.Keys | Where-Object { $ahora[$_] - $antes[$_] -ge 1024 } | Sort-Object)
+  $esperadas = @($pedidas -split ',' | ForEach-Object { [int]$_.Trim() } | Sort-Object)
+  $linea = "$(Get-Date -Format s)  $nombre : asked cards $pedidas, VRAM grew on cards $($reales -join ',')"
+  if (($reales -join ',') -eq ($esperadas -join ',')) { Write-Host "  OK  $linea" -ForegroundColor Green }
+  else { $linea = "WRONG CARDS  $linea"; Write-Host "  $linea" -ForegroundColor Red }
+  Add-Content -Path ".\arranque-q27-cards.log" -Value $linea
+}
+
 $env:Q27_API_KEY = $ApiKey   # the server reads the key from the environment, not from the command line
 Write-Host "`nstarting q27 on $Url, cards $Devices (KV $Kv, effort $Effort, $vis; key from $fuente; log: $Log)" -ForegroundColor Cyan
+$antes = Get-Vram
 $srv = Start-Q27 "q27" $argumentos $Url $Log
 if (-not $srv) { exit 1 }
+Test-Cards "main server" $antes $Devices
 
 $sub = $null
 if (-not $NoSub) {
@@ -162,9 +186,11 @@ if (-not $NoSub) {
   $subArgs = $comunes + @("--port", "$SubPort", "--devices", $SubDevice, "--ctx", "$SubCtx", "--cache-ram", "4096")
   Write-Host "`nstarting the subagent server on $SubUrl, card $SubDevice (context $SubCtx, text only; log: $SubLog)" -ForegroundColor Cyan
   $env:Q27_PREFILL_BATCH = "512"
+  $antes = Get-Vram
   $sub = Start-Q27 "subagent server" $subArgs $SubUrl $SubLog
   Remove-Item Env:Q27_PREFILL_BATCH
-  if (-not $sub) { Write-Host "  The main server keeps running." -ForegroundColor Yellow }
+  if ($sub) { Test-Cards "subagent server" $antes $SubDevice }
+  else { Write-Host "  The main server keeps running." -ForegroundColor Yellow }
 }
 
 $usadas = @(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits) | ForEach-Object { [int]$_ }
