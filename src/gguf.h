@@ -56,6 +56,10 @@ class GGUF {
   double get_float(const std::string& key) const;
   const std::string& get_str(const std::string& key) const;
 
+  // Unmaps and closes the file. Metadata and the tensor table stay, and every GTensor::data becomes nullptr.
+  // A server calls this when all tensors are on the cards: the file pages then stop counting as RAM in use.
+  void release_data();
+
  private:
   std::string path_;
   const uint8_t* base_ = nullptr;

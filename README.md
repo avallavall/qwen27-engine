@@ -118,7 +118,11 @@ full measurement log are in [PLAN.md](PLAN.md).
 - Windows: Visual Studio 2022 (the free Build Tools are enough) with "Desktop development with C++" and "C++ CMake
   tools for Windows" (CMake 3.28 or newer, Ninja).
 - Linux: gcc 13 or newer, CMake 3.28 or newer, Ninja.
-- 32 GB of system RAM. The prompt cache keeps up to 8 GB of conversation state in RAM by default.
+- 32 GB of system RAM. The prompt cache keeps up to 8 GB of conversation state in RAM by default. During the load,
+  the model file also uses RAM (about 12 GB per server, for about 20 s). The server unmaps the file when the load
+  ends. On Windows, a process commits system memory for every byte of VRAM it allocates, so Task Manager shows
+  committed memory grow by the VRAM size (about 41 GB for both servers). This is a reservation of RAM + page file,
+  not RAM in use. The page file needs room to grow for it.
 - Python 3.12, only for the tests and benchmarks.
 
 ## Model files

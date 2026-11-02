@@ -173,16 +173,23 @@ GGUF::GGUF(const std::string& path) : path_(path) {
   }
 }
 
-GGUF::~GGUF() {
+void GGUF::release_data() {
+  for (auto& t : tensors_) t.data = nullptr;
 #ifdef _WIN32
   if (base_) UnmapViewOfFile(base_);
   if (hmap_) CloseHandle((HANDLE)hmap_);
   if (hfile_) CloseHandle((HANDLE)hfile_);
+  hmap_ = nullptr;
+  hfile_ = nullptr;
 #else
   if (base_) munmap((void*)base_, size_);
   if (fd_ >= 0) close(fd_);
+  fd_ = -1;
 #endif
+  base_ = nullptr;
 }
+
+GGUF::~GGUF() { release_data(); }
 
 const GTensor* GGUF::find(const std::string& name) const {
   auto it = index_.find(name);

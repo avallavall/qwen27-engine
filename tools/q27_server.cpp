@@ -751,6 +751,7 @@ int main(int argc, char** argv) try {
     return 1;
   }
   Tokenizer tok(*model.g_);
+  model.g_->release_data();  // the weights are on the cards: the mapped file would stay in RAM for nothing
   const bool q8 = Decoder::kv_q8_from_env();
   int n_ctx = o.ctx;
   if (n_ctx <= 0) {
