@@ -20,6 +20,7 @@ const char* gtype_name(GType t) {
   switch (t) {
     case GType::F32: return "F32";
     case GType::F16: return "F16";
+    case GType::Q8_0: return "Q8_0";
     case GType::Q2_K: return "Q2_K";
     case GType::Q4_K: return "Q4_K";
     case GType::Q6_K: return "Q6_K";
@@ -40,6 +41,7 @@ int gtype_block_bytes(GType t) {
     case GType::F32: return 4;
     case GType::F16: return 2;
     case GType::BF16: return 2;
+    case GType::Q8_0: return 34;
     case GType::Q2_K: return 84;
     case GType::Q4_K: return 144;
     case GType::Q6_K: return 210;
@@ -57,9 +59,12 @@ int gtype_block_bytes(GType t) {
 int gtype_block_size(GType t) {
   switch (t) {
     case GType::F32: case GType::F16: case GType::BF16: return 1;
+    case GType::Q8_0: return 32;
     default: gtype_block_bytes(t); return 256;
   }
 }
+
+int gtype_bytes_256(GType t) { return gtype_block_bytes(t) * (256 / gtype_block_size(t)); }
 
 namespace {
 

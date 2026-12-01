@@ -30,6 +30,9 @@ template <> struct Gm<GType::Q6_K>   { static constexpr bool k16 = true,  has_mi
 template <> struct Gm<GType::IQ2_XS> { static constexpr bool k16 = true,  has_min = false; };
 template <> struct Gm<GType::IQ2_S>  { static constexpr bool k16 = true,  has_min = false; };
 template <> struct Gm<GType::IQ1_M>  { static constexpr bool k16 = true,  has_min = false; };
+// Raw words per (row, sub-block) unit that load_raw reads one K block ahead: 8, or 9 for Q8_0 (32 int8 + the scale).
+template <GType T> constexpr int kRaw = 8;
+template <> constexpr int kRaw<GType::Q8_0> = 9;
 
 struct WPtr {
   const uint8_t *f0, *f1, *f2, *f3, *d;
@@ -45,7 +48,7 @@ __device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(*(c
 // GEMM issues these loads one K block ahead), decode_raw turns them into the int8 weights and scales.
 __device__ __forceinline__ float hbits2f(uint32_t b) { return __half2float(__ushort_as_half((unsigned short)b)); }
 template <GType T>
-__device__ __forceinline__ void load_raw(const WPtr& m, size_t tb, int s, int r, uint32_t (&w)[8]) {
+__device__ __forceinline__ void load_raw(const WPtr& m, size_t tb, int s, int r, uint32_t (&w)[kRaw<T>]) {
   const size_t c = tb * 8 + s;
   if constexpr (T == GType::IQ3_S) {
     const uint2 qa = *(const uint2*)(m.f0 + c * 64 + r * 8);
@@ -79,10 +82,15 @@ __device__ __forceinline__ void load_raw(const WPtr& m, size_t tb, int s, int r,
     w[4] = u16(m.d + tb * 16 + r * 2);
   } else if constexpr (T == GType::IQ1_M) {
     w[0] = u32(m.f0 + c * 32 + r * 4); w[1] = u16(m.f1 + c * 16 + r * 2); w[2] = u8(m.f2 + c * 8 + r); w[3] = u16(m.d + tb * 16 + r * 2);
+  } else if constexpr (T == GType::Q8_0) {
+    const uint4 a = *(const uint4*)(m.f0 + c * 256 + r * 32);
+    const uint4 b = *(const uint4*)(m.f0 + c * 256 + r * 32 + 16);
+    w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w; w[4] = b.x; w[5] = b.y; w[6] = b.z; w[7] = b.w;
+    w[8] = u16(m.f1 + c * 16 + r * 2);
   }
 }
 template <GType T>
-__device__ __forceinline__ void decode_raw(const uint32_t (&w)[8], int r, const uint32_t* lut, const uint32_t (&kv)[4],
+__device__ __forceinline__ void decode_raw(const uint32_t (&w)[kRaw<T>], int r, const uint32_t* lut, const uint32_t (&kv)[4],
                                            uint32_t (&q)[8], float (&scl)[2], float (&mn)[2]) {
   mn[0] = mn[1] = 0.f;
   if constexpr (T == GType::IQ3_S) {
@@ -202,6 +210,10 @@ __device__ __forceinline__ void decode_raw(const uint32_t (&w)[8], int r, const 
     const float d = hbits2f(w[3]);
     scl[0] = d * (float)(2 * (int)(sc6 & 7) + 1) / 8;
     scl[1] = d * (float)(2 * (int)((sc6 >> 3) & 7) + 1) / 8;
+  } else if constexpr (T == GType::Q8_0) {
+#pragma unroll
+    for (int i = 0; i < 8; i++) { q[i] = w[i]; }
+    scl[0] = scl[1] = hbits2f(w[8]);
   }
 }
 
@@ -347,6 +359,11 @@ __device__ __forceinline__ void unpack_row(const WPtr& m, size_t tb, int s, int 
     const float d = h2f(m.d + tb * 16 + r * 2);
     scl[0] = d * (float)(2 * (int)(sc6 & 7) + 1) / 8;
     scl[1] = d * (float)(2 * (int)((sc6 >> 3) & 7) + 1) / 8;
+  } else if constexpr (T == GType::Q8_0) {
+    const uint4 a = *(const uint4*)(m.f0 + c * 256 + r * 32);
+    const uint4 b = *(const uint4*)(m.f0 + c * 256 + r * 32 + 16);
+    q[0] = a.x; q[1] = a.y; q[2] = a.z; q[3] = a.w; q[4] = b.x; q[5] = b.y; q[6] = b.z; q[7] = b.w;
+    scl[0] = scl[1] = h2f(m.f1 + c * 16 + r * 2);
   }
 }
 
@@ -440,7 +457,7 @@ __global__ void __launch_bounds__(C::NTHR, C::MINB) qgemm_kernel(WPtr m, const i
   // before the MMAs of block kb, so their memory latency hides behind the tensor-core work.
   constexpr int UPT = CBW * 8 / NTHR, XPT = CBT * 16 / NTHR, DPT = (CBT * 8 + NTHR - 1) / NTHR, SPT = MIN ? CBT * 16 / NTHR : 0;
   static_assert(CBW * 8 % NTHR == 0 && CBT * 16 % NTHR == 0, "tile sizes");
-  uint32_t raw[UPT][8];
+  uint32_t raw[UPT][kRaw<T>];
   uint4 xv[XPT];
   float dv[DPT];
   [[maybe_unused]] float sv[SPT > 0 ? SPT : 1];
@@ -603,6 +620,7 @@ void gemm_launch(const QMat& w, const int8_t* xq, const float* xd, const float* 
   // Default (2026-10-07, bench_gemm at 1024 rows): 128 x 128 with 16 warps from 256 rows (+5-11% on the IQ types),
   // except Q6_K and Q4_K (128 x 64 is as fast or faster there).
   int cfg = gemm_cfg();
+  // Q8_0 (2026-12-01, M = 1024): 128 x 128 with 16 warps 69 TOPS against 64 for 128 x 64.
   if (cfg < 0) cfg = (M >= 256 && T != GType::Q6_K && T != GType::Q4_K) ? 4 : 0;
   switch (cfg) {
     case 1: gemm_launch_c<T, GCfg<64, 64, 2, 4, 2>>(w, xq, xd, xs, y, M, s); break;
@@ -630,6 +648,7 @@ void qgemm(const QMat& w, const int8_t* xq, const float* xd, const float* xs, fl
     case GType::IQ2_XS: gemm_launch<GType::IQ2_XS>(w, xq, xd, xs, y, M, s); break;
     case GType::IQ2_S: gemm_launch<GType::IQ2_S>(w, xq, xd, xs, y, M, s); break;
     case GType::IQ1_M: gemm_launch<GType::IQ1_M>(w, xq, xd, xs, y, M, s); break;
+    case GType::Q8_0: gemm_launch<GType::Q8_0>(w, xq, xd, xs, y, M, s); break;
     default: throw std::runtime_error(std::string("qgemm: type not supported: ") + gtype_name(w.type));
   }
   CK(cudaGetLastError());

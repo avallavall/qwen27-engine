@@ -9,13 +9,15 @@ namespace q27 {
 
 // ggml type ids used by this model (ggml.h enum ggml_type).
 enum class GType : uint32_t {
-  F32 = 0, F16 = 1, Q2_K = 10, Q4_K = 12, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18,
+  F32 = 0, F16 = 1, Q8_0 = 8, Q2_K = 10, Q4_K = 12, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18,
   IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, BF16 = 30,
 };
 const char* gtype_name(GType t);
 // Bytes per block and weights per block. Throws for types this engine does not know.
 int gtype_block_bytes(GType t);
 int gtype_block_size(GType t);
+// Bytes per 256 weights, the block of the tile layout (qmat.h). Q8_0: 8 consecutive 32-weight blocks = 272 bytes.
+int gtype_bytes_256(GType t);
 
 struct GTensor {
   std::string name;

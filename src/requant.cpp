@@ -87,6 +87,15 @@ void deq_q6_k(const uint8_t* b, float* y) {
   }
 }
 
+// 256 weights of Q8_0 = 8 blocks of (fp16 d, int8 qs[32]), ggml dequantize_row_q8_0
+void deq_q8_0_256(const uint8_t* b, float* y) {
+  for (int i = 0; i < 8; i++) {
+    const uint8_t* blk = b + 34 * i;
+    const float d = h2f(rd16(blk));
+    for (int j = 0; j < 32; j++) y[32 * i + j] = d * (float)(int8_t)blk[2 + j];
+  }
+}
+
 void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
   if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
   else {
@@ -310,10 +319,11 @@ GType parse_gtype(const std::string& s) {
 }
 
 std::vector<uint8_t> requant(const GTensor& t, GType to, int threads) {
-  if (t.type != GType::Q6_K && t.type != GType::Q4_K) throw std::runtime_error("requant: source " + t.name + " must be Q6_K or Q4_K");
+  if (t.type != GType::Q6_K && t.type != GType::Q4_K && t.type != GType::Q8_0)
+    throw std::runtime_error("requant: source " + t.name + " must be Q6_K, Q4_K or Q8_0");
   if (to != GType::Q4_K && to != GType::IQ4_XS) throw std::runtime_error("requant: target must be Q4_K or IQ4_XS");
   const int64_t K = t.ne[0], nb = K / QK, rows = t.rows();
-  const int src_bb = gtype_block_bytes(t.type), dst_bb = gtype_block_bytes(to);
+  const int src_bb = gtype_bytes_256(t.type), dst_bb = gtype_bytes_256(to);
   std::vector<uint8_t> out((size_t)(rows * nb * dst_bb));
   auto work = [&](int64_t r0, int64_t r1) {
     float x[QK];
@@ -321,7 +331,9 @@ std::vector<uint8_t> requant(const GTensor& t, GType to, int threads) {
       for (int64_t b = 0; b < nb; b++) {
         const uint8_t* src = t.data + (size_t)(r * nb + b) * src_bb;
         uint8_t* dst = out.data() + (size_t)(r * nb + b) * dst_bb;
-        if (t.type == GType::Q6_K) deq_q6_k(src, x); else deq_q4_k(src, x);
+        if (t.type == GType::Q6_K) deq_q6_k(src, x);
+        else if (t.type == GType::Q8_0) deq_q8_0_256(src, x);
+        else deq_q4_k(src, x);
         if (to == GType::Q4_K) q_q4_k(x, dst); else q_iq4_xs(x, dst);
       }
   };

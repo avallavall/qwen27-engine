@@ -50,6 +50,7 @@ Layout layout_of(GType t) {
     case GType::IQ2_XS: return layout_t<GType::IQ2_XS>();
     case GType::IQ2_S: return layout_t<GType::IQ2_S>();
     case GType::IQ1_M: return layout_t<GType::IQ1_M>();
+    case GType::Q8_0: return layout_t<GType::Q8_0>();
     default: throw std::runtime_error(std::string("qmat: type not supported: ") + gtype_name(t));
   }
 }
@@ -60,6 +61,7 @@ bool qmat_supported(GType t) {
   switch (t) {
     case GType::IQ3_S: case GType::IQ3_XXS: case GType::IQ4_XS: case GType::Q4_K: case GType::Q2_K:
     case GType::Q6_K: case GType::IQ2_XXS: case GType::IQ2_XS: case GType::IQ2_S: case GType::IQ1_M:
+    case GType::Q8_0:
       return true;
     default:
       return false;
@@ -185,6 +187,10 @@ __global__ void repack_kernel(RepackArgs a) {
         const uint16_t dh = (uint16_t)((s16[0] >> 12) | ((s16[1] >> 8) & 0x00F0) | ((s16[2] >> 4) & 0x0F00) | (s16[3] & 0xF000));
         d[2 * r] = (uint8_t)(dh & 0xFF); d[2 * r + 1] = (uint8_t)(dh >> 8);
       }
+    } else if constexpr (T == GType::Q8_0) {  // 8 x (d, qs[32]): sub-block s is the s-th 32-weight block
+      const uint8_t* blk = src + 34 * s;
+      for (int jj = 0; jj < 32; jj++) f0[r * 32 + jj] = blk[2 + jj];
+      f1[r * 2] = blk[0]; f1[r * 2 + 1] = blk[1];
     }
   }
   if constexpr (T == GType::IQ3_S) { *(uint32_t*)f3 = nib; }
@@ -214,7 +220,7 @@ static QMat repack_from_scratch(GType type, int N, int K, const void* scratch, c
   for (int i = 0; i < L.nf; i++) { m.f[i] = m.buf + off; off += align256(ntb * 8 * L.w[i]); }
   m.d = m.buf + off;
   m.dw = L.dw;
-  RepackArgs a{(const uint8_t*)scratch, {m.f[0], m.f[1], m.f[2], m.f[3]}, m.buf + off, m.nb, m.ntiles, gtype_block_bytes(type)};
+  RepackArgs a{(const uint8_t*)scratch, {m.f[0], m.f[1], m.f[2], m.f[3]}, m.buf + off, m.nb, m.ntiles, gtype_bytes_256(type)};
   const size_t nchunks = ntb * 8;
   switch (type) {
     case GType::IQ3_S: repack_launch<GType::IQ3_S>(a, nchunks, s); break;
@@ -227,6 +233,7 @@ static QMat repack_from_scratch(GType type, int N, int K, const void* scratch, c
     case GType::IQ2_XS: repack_launch<GType::IQ2_XS>(a, nchunks, s); break;
     case GType::IQ2_S: repack_launch<GType::IQ2_S>(a, nchunks, s); break;
     case GType::IQ1_M: repack_launch<GType::IQ1_M>(a, nchunks, s); break;
+    case GType::Q8_0: repack_launch<GType::Q8_0>(a, nchunks, s); break;
     default: throw std::runtime_error("qmat: no repack for " + std::string(gtype_name(type)));
   }
   CK(cudaGetLastError());
@@ -242,7 +249,7 @@ QMat qmat_upload(const GTensor& t, int row0, int N, void* scratch, size_t scratc
 
 QMat qmat_upload_shard(const GTensor& t, const std::vector<int>& rows, const std::vector<int>& blocks, void* scratch,
                        size_t scratch_bytes, cudaStream_t s) {
-  const int bb = gtype_block_bytes(t.type);
+  const int bb = gtype_bytes_256(t.type);
   const int src_nb = (int)(t.ne[0] / 256);
   const int nb = blocks.empty() ? src_nb : (int)blocks.size();
   const size_t row_bytes = (size_t)nb * bb;
@@ -349,8 +356,10 @@ __device__ __forceinline__ void load_chunk(const MatArgs& m, size_t tb, int sub,
     load_w2<16>(w, m.f2 + c * 8); load_w2<18>(w, m.f3 + c * 8);
   } else if constexpr (T == GType::IQ1_M) {
     load_words<0, 2>(w, m.f0 + c * 32); load_words<8, 1>(w, m.f1 + c * 16); load_w2<12>(w, m.f2 + c * 8);
+  } else if constexpr (T == GType::Q8_0) {
+    load_words<0, 16>(w, m.f0 + c * 256); load_words<64, 1>(w, m.f1 + c * 16);
   }
-  load_words<DOFF, DW / 16>(w, m.d + tb * DW);
+  if constexpr (DW > 0) { load_words<DOFF, DW / 16>(w, m.d + tb * DW); }
 }
 
 __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
@@ -363,7 +372,7 @@ __device__ __forceinline__ void prefetch_chunk(const MatArgs& m, size_t tb, int 
   if constexpr (w1 > 0) { prefetch_l2(m.f1 + c * w1); }
   if constexpr (w2 > 0) { prefetch_l2(m.f2 + c * w2); }
   if constexpr (w3 > 0) { prefetch_l2(m.f3 + c * w3); }
-  if (sub == 0) prefetch_l2(m.d + tb * Tr<T>::dw);
+  if constexpr (Tr<T>::dw > 0) { if (sub == 0) prefetch_l2(m.d + tb * Tr<T>::dw); }
 }
 
 template <int NW>
@@ -631,6 +640,22 @@ __device__ __forceinline__ void dot_chunk(const uint32_t (&w)[Tr<T>::cw], const 
       for (int c = 0; c < NC; c++)
         acc[r * NC + c] += (dw * dy[c]) * (((float)si[c][0] + sf[c][0]) * sc0 + ((float)si[c][1] + sf[c][1]) * sc1);
     }
+  } else if constexpr (T == GType::Q8_0) {
+    // llama.cpp vec_dot_q8_0_q8_1: d8_0 * d8_1 * sum(q8_0 * q8_1)
+    const __half* dh = (const __half*)&w[64];
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+      int sumi[NC];
+#pragma unroll
+      for (int c = 0; c < NC; c++) sumi[c] = 0;
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+#pragma unroll
+        for (int c = 0; c < NC; c++) sumi[c] = __dp4a((int)w[8 * r + i], u[c][i], sumi[c]);
+      const float dw = __half2float(dh[r]);
+#pragma unroll
+      for (int c = 0; c < NC; c++) acc[r * NC + c] += (dw * dy[c]) * (float)sumi[c];
+    }
   }
 }
 
@@ -806,6 +831,7 @@ void qgemv(const QMat& m, const int8_t* xq, const float* xd, float* y, int ncols
     case GType::IQ2_XS: launch_nc<GType::IQ2_XS>(m, xq, xd, y, ncols, s); break;
     case GType::IQ2_S: launch_nc<GType::IQ2_S>(m, xq, xd, y, ncols, s); break;
     case GType::IQ1_M: launch_nc<GType::IQ1_M>(m, xq, xd, y, ncols, s); break;
+    case GType::Q8_0: launch_nc<GType::Q8_0>(m, xq, xd, y, ncols, s); break;
     default: throw std::runtime_error(std::string("qgemv: type not supported: ") + gtype_name(m.type));
   }
   CK(cudaGetLastError());

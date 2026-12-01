@@ -36,6 +36,9 @@ template <> struct Tr<GType::IQ2_XXS> { static constexpr int nf = 1, w[4] = {64,
 template <> struct Tr<GType::IQ2_XS>  { static constexpr int nf = 2, w[4] = {64, 8, 0, 0},    dw = 16, lut_off = TB_IQ2XS,  lut_n = 1024, cw = 22; };
 template <> struct Tr<GType::IQ2_S>   { static constexpr int nf = 4, w[4] = {32, 32, 8, 8},   dw = 16, lut_off = TB_IQ2S,   lut_n = 2048, cw = 24; };
 template <> struct Tr<GType::IQ1_M>   { static constexpr int nf = 3, w[4] = {32, 16, 8, 0},   dw = 16, lut_off = TB_IQ1M,   lut_n = 2048, cw = 18; };
+// Q8_0: int8 weights (8 rows x 32 per chunk) and the fp16 scale of each 32-weight block (8 rows x 2 bytes); no
+// per-256 scale (dw = 0).
+template <> struct Tr<GType::Q8_0>    { static constexpr int nf = 2, w[4] = {256, 16, 0, 0},  dw = 0,  lut_off = 0,         lut_n = 0,    cw = 68; };
 
 
 // Codebooks of all types on the current device (built on first use).

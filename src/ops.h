@@ -21,6 +21,9 @@ void swiglu(const float* g, const float* u, float* y, int n, cudaStream_t s);
 // An id < 0 selects row (-id - 1) of img (f32 [rows][n], image embeddings) instead.
 void get_rows_iq2_s(const uint8_t* table, int64_t row_bytes, const int* ids, int T, float* y, int n, cudaStream_t s,
                     const float* img = nullptr);
+// Same for a table of type `type` (ggml type id): IQ2_S, Q6_K, Q8_0 or BF16. Values as ggml's dequantize_row_*.
+void get_rows(uint32_t type, const uint8_t* table, int64_t row_bytes, const int* ids, int T, float* y, int n, cudaStream_t s,
+              const float* img = nullptr);
 // ya[t] = Wa x[t], yb[t] = Wb x[t] for two BF16 matrices of N rows (ssm_alpha and ssm_beta), f32 x [T][K].
 void gemv_bf16_pair(const __nv_bfloat16* Wa, const __nv_bfloat16* Wb, const float* x, float* ya, float* yb, int N, int K,
                     int T, cudaStream_t s);

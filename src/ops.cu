@@ -374,6 +374,38 @@ __global__ void get_rows_iq2_s_kernel(const uint8_t* __restrict__ table, int64_t
   }
 }
 
+// Embedding rows of Q6_K / Q8_0 / BF16 tables: grid (n / 256, T), 256 threads, one output value per thread.
+// TY = ggml type id (14 Q6_K, 8 Q8_0, 30 BF16). Same values as ggml dequantize_row_q6_K / _q8_0 / bf16.
+template <int TY>
+__global__ void get_rows_q_kernel(const uint8_t* __restrict__ table, int64_t row_bytes, const int* __restrict__ ids,
+                                  float* __restrict__ y, int n, const float* __restrict__ img) {
+  pdl_wait();
+  pdl_trigger();
+  const int tok = blockIdx.y;
+  const int id = ids[tok];
+  const int e = threadIdx.x;  // 0..255 inside the 256-value group blockIdx.x
+  const size_t o = (size_t)blockIdx.x * 256 + e;
+  float* out = y + (size_t)tok * n + o;
+  if (id < 0) { *out = img[(size_t)(-id - 1) * n + o]; return; }
+  const uint8_t* row = table + (size_t)id * row_bytes;
+  if constexpr (TY == 14) {  // Q6_K: ql[128] qh[64] scales[16] d
+    const uint8_t* b = row + (size_t)blockIdx.x * 210;
+    const int half = e >> 7, which = (e & 127) >> 5, l = e & 31;
+    const uint8_t ql = b[64 * half + ((which & 1) ? 32 : 0) + l];
+    const uint8_t qh = b[128 + 32 * half + l];
+    const int q = (int)(((which < 2) ? (ql & 0xF) : (ql >> 4)) | (((qh >> (2 * which)) & 3) << 4)) - 32;
+    const int sc = (int)(int8_t)b[192 + 8 * half + (l >> 4) + 2 * which];
+    const float d = __half2float(*(const __half*)(b + 208));
+    *out = d * (float)sc * (float)q;
+  } else if constexpr (TY == 8) {  // Q8_0: 8 x (d, qs[32]) per 256 values
+    const uint8_t* b = row + (size_t)blockIdx.x * 272 + 34 * (e >> 5);
+    *out = __half2float(*(const __half*)b) * (float)(int8_t)b[2 + (e & 31)];
+  } else {  // BF16
+    const uint16_t v = ((const uint16_t*)row)[o];
+    *out = __uint_as_float((uint32_t)v << 16);
+  }
+}
+
 // ---------------------------------------------------------------- BF16 GEMV (ssm_alpha, ssm_beta)
 // Grid (2N, T): block per output row of two matrices (rows 0..N-1 from Wa, N..2N-1 from Wb), 256 threads over K.
 __global__ void gemv_bf16_pair_kernel(const __nv_bfloat16* __restrict__ Wa, const __nv_bfloat16* __restrict__ Wb,
@@ -763,6 +795,17 @@ void get_rows_iq2_s(const uint8_t* table, int64_t row_bytes, const int* ids, int
     grid_dev[dev] = g;
   }
   launch_k(get_rows_iq2_s_kernel, dim3(n / 256, T), 32, 0, s, table, row_bytes, ids, grid_dev[dev], y, n, img);
+}
+
+void get_rows(uint32_t type, const uint8_t* table, int64_t row_bytes, const int* ids, int T, float* y, int n, cudaStream_t s,
+              const float* img) {
+  switch (type) {
+    case 22: get_rows_iq2_s(table, row_bytes, ids, T, y, n, s, img); return;
+    case 14: launch_k(get_rows_q_kernel<14>, dim3(n / 256, T), 256, 0, s, table, row_bytes, ids, y, n, img); return;
+    case 8: launch_k(get_rows_q_kernel<8>, dim3(n / 256, T), 256, 0, s, table, row_bytes, ids, y, n, img); return;
+    case 30: launch_k(get_rows_q_kernel<30>, dim3(n / 256, T), 256, 0, s, table, row_bytes, ids, y, n, img); return;
+    default: throw std::runtime_error("get_rows: embedding type " + std::to_string(type) + " not supported");
+  }
 }
 
 void gemv_bf16_pair(const __nv_bfloat16* Wa, const __nv_bfloat16* Wb, const float* x, float* ya, float* yb, int N, int K,
