@@ -44,7 +44,9 @@ Server, `vllm-compare\bench_serve.py` (same requests as the vLLM comparison in `
 | q27 IQ3_S, tensor split, 2 cards (as before) | 130.9 tok/s | 1.0 s / 148.1 | 71.9 s / 1364 | yes |
 | vLLM 0.32 FP8, pipeline parallel, 3 cards, 180k, no MTP | 14.6 tok/s | 0.5 s / 14.6 | 138.7 s / 709 | yes |
 
-- One sequence at a time (as before): with 4 or 8 users the total stays at the one-user speed and the others queue.
+- Measured with one request at a time: with 4 or 8 users the total stayed at the one-user speed and the others
+  queued. Since 2026-12-02 the server batches up to 4 requests (`--parallel`, 3 in `arranca-q27-pp.ps1`): Q8_0 with 3
+  users gives 48 tok/s in total, first token in 0.6 s ([BATCHING.md](BATCHING.md)).
 - Prompt reading is pipelined over the cards (below): 1725 tok/s against 803 tok/s card after card on the same prompt,
   with the same answer at temperature 0. Q8_0 reads prompts faster than Q6_K: its GEMM uses the int8 weights as they
   are.
@@ -118,6 +120,7 @@ The server options behind it: `--split layer`, `--pp-layers 20,24,20` (default: 
 
 ## Limits
 
-- One sequence at a time, as before: the cards work one after the other on each decode step, so a step costs the time
-  to read all the weights once (about 29 GB for Q8_0). More users queue.
+- The cards work one after the other on each decode step, so a step costs the time to read all the weights once
+  (about 29 GB for Q8_0). Several requests share that step ([BATCHING.md](BATCHING.md)): 2 requests cost about 5%
+  more per step than one, 4 about 40% more.
 - The layer split on two cards works but gains nothing over the tensor split unless the weights do not fit.

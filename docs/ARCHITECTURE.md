@@ -244,8 +244,9 @@ image's position, as in llama.cpp. Image rows also pass through the MTP block.
   on 41 million tokens.
 - The XML tool-call format of the model is parsed while streaming. It matches llama.cpp's parser on 33,988 of 34,000
   random outputs; the remaining 12 are a llama.cpp bug at end of stream.
-- One compute slot with a FIFO queue. Responses use llama.cpp's shapes (`reasoning_content`, `timings`, a usage
-  chunk).
+- Up to 4 compute slots (`--parallel`) with a FIFO queue: the generating slots advance in one batched speculative
+  step, prompts are read in chunks between steps ([BATCHING.md](BATCHING.md)). Responses use llama.cpp's shapes
+  (`reasoning_content`, `timings`, a usage chunk).
 
 ## Numerics
 

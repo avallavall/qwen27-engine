@@ -302,7 +302,8 @@ llama.cpp link a llama.cpp build (`Q27_LLAMA_BIN`) and its source headers (`Q27_
   36 ms per step (two cards: 21 ms), and the context must be set by hand. The automatic size keeps reserves meant
   for two cards and gives only about 12k tokens. `--ctx 65536` with `Q27_PREFILL_BATCH=512` fits a 16 GB card
   without a screen (peak 15.6 GB).
-- One request computes at a time; others wait in a queue.
+- Up to 4 requests compute at the same time (`--parallel N`, batched steps); more wait in a queue. Each extra slot
+  takes memory from the context of the first: see [docs/BATCHING.md](docs/BATCHING.md).
 - No logprobs, grammars, JSON schema output or repetition penalties. `top_k` is at most 20.
 - A trailing assistant message starts a new turn. The engine does not continue it.
 - Images: `data:` URIs only (no remote URLs), no WebP.

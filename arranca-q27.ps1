@@ -3,6 +3,9 @@
 # With a third card it also starts a subagent server on port 8082 (one card, 64k context, no vision).
 # Usage:  powershell -File arranca-q27.ps1            ->  main http://127.0.0.1:8080, subagents :8082
 #         powershell -File arranca-q27.ps1 -NoSub     ->  main server only
+#         powershell -File arranca-q27.ps1 -Parallel 1  ->  the main server serves one request at a time (largest context)
+# The main server serves -Parallel requests at the same time (default 2: the first gets the largest context that fits,
+# the others -SlotCtx each); all of them advance in one batched step, about 1.6x the total speed of one.
 #         powershell -File arranca-q27.ps1 -Port 8081 -SubPort 8083  (test ports; a running llama-server must stop
 #                                                       first: both need the VRAM)
 # Cards: by default the main server takes the card that drives the screen plus the next card, and the subagent
@@ -14,7 +17,9 @@ param(
   [string]$Bind = "0.0.0.0",     # 0.0.0.0 = reachable over LAN and VPN, as production
   [string]$ApiKey = "",
   [string]$Effort = "medium",    # default reasoning effort: low, medium, xhigh (high is taken as xhigh)
-  [int]$Ctx = 0,                 # 0 = the largest context that fits (262144 with q8_0 KV)
+  [int]$Ctx = 0,                 # 0 = the largest context that fits (262144 with q8_0 KV; less with -Parallel 2+)
+  [int]$Parallel = 2,            # requests the main server serves at the same time (1-4); each extra one takes memory
+  [int]$SlotCtx = 65536,         # context of each extra request slot (the first slot gets the rest)
   [ValidateSet("q8_0", "f16")]
   [string]$Kv = "q8_0",          # KV cache type: q8_0 (default) or f16 (-Kv f16)
   [string]$Model = "",           # model files: see Find-ModelFile below
@@ -116,6 +121,7 @@ if (Test-Path $Mmproj) {
   $vis = "vision ON"
 }
 if ($Ctx -gt 0) { $argumentos += @("--ctx", "$Ctx") }
+if ($Parallel -gt 1) { $argumentos += @("--parallel", "$Parallel", "--sub-ctx", "$SlotCtx") }
 
 # Starts one server, waits for /health and sends one real request. Returns the process, or $null if it failed.
 function Start-Q27([string]$nombre, [string[]]$argus, [string]$url, [string]$log) {
@@ -138,6 +144,9 @@ function Start-Q27([string]$nombre, [string[]]$argus, [string]$url, [string]$log
   try {
     $p = Invoke-RestMethod "$url/props" -Headers $cab -TimeoutSec 10
     Write-Host ("  context {0} tokens, KV {1}, vision {2}" -f $p.default_generation_settings.n_ctx, $p.kv_cache_type, $p.modalities.vision) -ForegroundColor Green
+    if ($p.total_slots -gt 1) {
+      Write-Host ("  {0} requests at the same time; context of each: {1} tokens" -f $p.total_slots, ($p.slot_ctx -join ' / ')) -ForegroundColor Green
+    }
   } catch {}
   try {
     $cuerpo = @{ messages = @(@{ role = "user"; content = "Say OK." }); max_tokens = 200 } | ConvertTo-Json -Depth 5

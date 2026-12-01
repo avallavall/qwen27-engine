@@ -240,24 +240,25 @@ int Engine::reuse_len(const Seq& q, const std::vector<int>& P) const {
   return best;
 }
 
-// The free slot for prompt P: enough room for it; the longest reusable prefix; without one, the slot whose sequence is
-// cheapest to lose (shortest), then the smallest slot (big slots stay free for long prompts), then the least recently
-// used.
+// The free slot for prompt P, among those with room for it: the most tokens reused against the tokens of the slot's
+// sequence that the prompt would drop (score 2 * reused - live length: a short shared prefix, such as the system
+// prompt, does not evict a long conversation while a slot with a short one is free); then the smallest slot (large
+// slots stay free for long prompts); then the least recently used. A prompt that continues a sequence in host RAM
+// gets it back in prepare(), into whichever slot this picks.
 int Engine::pick_slot(const std::vector<int>& P) {
   const int need = (int)P.size() + 2 * Decoder::kMaxT + 1;
-  int best = -1, best_reuse = -1;
+  int best = -1;
+  long long best_score = 0;
   for (const Slot& s : slots_) {
     if (s.phase != Slot::kFree || s.n_ctx < need) continue;
-    const int r = reuse_len(s.live, P);
-    if (best < 0) { best = s.id; best_reuse = r; continue; }
+    const long long score = 2LL * reuse_len(s.live, P) - (long long)s.live.toks.size();
+    if (best < 0) { best = s.id; best_score = score; continue; }
     const Slot& b = slots_[best];
     bool better;
-    if (r != best_reuse) better = r > best_reuse;
-    else if (r > 0) better = s.live.used > b.live.used;
-    else if (s.live.toks.size() != b.live.toks.size()) better = s.live.toks.size() < b.live.toks.size();
+    if (score != best_score) better = score > best_score;
     else if (s.n_ctx != b.n_ctx) better = s.n_ctx < b.n_ctx;
     else better = s.live.used < b.live.used;
-    if (better) { best = s.id; best_reuse = r; }
+    if (better) { best = s.id; best_score = score; }
   }
   return best;
 }

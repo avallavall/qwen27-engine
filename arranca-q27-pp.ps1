@@ -7,6 +7,9 @@
 # Usage:  powershell -File arranca-q27-pp.ps1                 ->  Q8_0 on http://127.0.0.1:8080 (and :8082)
 #         powershell -File arranca-q27-pp.ps1 -Quant Q6_K     ->  Q6_K (faster, almost the same quality)
 #         powershell -File arranca-q27-pp.ps1 -Port2 0        ->  port 8080 only
+#         powershell -File arranca-q27-pp.ps1 -Parallel 1     ->  one request at a time (as before)
+# It serves -Parallel requests at the same time (default 3: the first gets the largest context that fits, the others
+# -SlotCtx each); they advance in one batched step: with 3 users about 1.9x the total speed of one.
 # The API key is read when the script runs: -ApiKey, else $env:Q27_API_KEY, else QWEN_LOCAL_API_KEY from
 # ~\.qwen\.env (the key Qwen Code sends). It is never written to a file.
 param(
@@ -18,6 +21,8 @@ param(
   [string]$ApiKey = "",
   [string]$Effort = "medium",    # default reasoning effort: low, medium, xhigh
   [int]$Ctx = 0,                 # 0 = the largest context that fits (262144 with q8_0 KV)
+  [int]$Parallel = 3,            # requests served at the same time (1-4; both ports share them); 1 = one at a time
+  [int]$SlotCtx = 65536,         # context of each extra request slot (the first slot gets the rest)
   [ValidateSet("q8_0", "f16")]
   [string]$Kv = "q8_0",
   [string]$Model = "",           # a GGUF by hand (else the -Quant file in qwen38_27\models\Qwen3.8-27B)
@@ -87,6 +92,7 @@ $argumentos = @("-m", $Model, "--host", $Bind, "--port", "$Port", "--devices", $
 if ($Port2 -gt 0) { $argumentos += @("--port2", "$Port2") }
 if ($Layers) { $argumentos += @("--pp-layers", $Layers) }
 if ($Ctx -gt 0) { $argumentos += @("--ctx", "$Ctx") }
+if ($Parallel -gt 1) { $argumentos += @("--parallel", "$Parallel", "--sub-ctx", "$SlotCtx") }
 $vis = "text only"
 if (-not $NoVision -and (Test-Path $Mmproj)) {
   $argumentos += @("--mmproj", (Resolve-Path $Mmproj).Path, "--image-min-tokens", "1024")
@@ -113,6 +119,9 @@ $cab = @{ "Authorization" = "Bearer $ApiKey" }
 try {
   $p = Invoke-RestMethod "$Url/props" -Headers $cab -TimeoutSec 10
   Write-Host ("  context {0} tokens, KV {1}, vision {2}" -f $p.default_generation_settings.n_ctx, $p.kv_cache_type, $p.modalities.vision) -ForegroundColor Green
+  if ($p.total_slots -gt 1) {
+    Write-Host ("  {0} requests at the same time; context of each: {1} tokens" -f $p.total_slots, ($p.slot_ctx -join ' / ')) -ForegroundColor Green
+  }
 } catch {}
 try {
   $cuerpo = @{ messages = @(@{ role = "user"; content = "Say OK." }); max_tokens = 200 } | ConvertTo-Json -Depth 5
