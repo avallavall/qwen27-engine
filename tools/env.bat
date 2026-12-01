@@ -8,8 +8,9 @@ rem   Q27_LLAMA_BIN  folder with a llama.cpp build (llama.dll, llama-common.dll,
 rem   Q27_LLAMA_SRC  the llama.cpp source tree of the same commit (headers)
 set "Q27_PF86=%ProgramFiles(x86)%"
 if defined Q27_VCVARS goto have_vs
-for %%e in (BuildTools Community Professional Enterprise) do if not defined Q27_VCVARS if exist "%Q27_PF86%\Microsoft Visual Studio\2022\%%e\VC\Auxiliary\Build\vcvarsall.bat" set "Q27_VCVARS=%Q27_PF86%\Microsoft Visual Studio\2022\%%e\VC\Auxiliary\Build\vcvarsall.bat"
-for %%e in (BuildTools Community Professional Enterprise) do if not defined Q27_VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\%%e\VC\Auxiliary\Build\vcvarsall.bat" set "Q27_VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\%%e\VC\Auxiliary\Build\vcvarsall.bat"
+rem Visual Studio 2022, else 2026 (version folder "18")
+for %%v in (2022 18) do for %%e in (BuildTools Community Professional Enterprise) do if not defined Q27_VCVARS if exist "%Q27_PF86%\Microsoft Visual Studio\%%v\%%e\VC\Auxiliary\Build\vcvarsall.bat" set "Q27_VCVARS=%Q27_PF86%\Microsoft Visual Studio\%%v\%%e\VC\Auxiliary\Build\vcvarsall.bat"
+for %%v in (2022 18) do for %%e in (BuildTools Community Professional Enterprise) do if not defined Q27_VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\%%v\%%e\VC\Auxiliary\Build\vcvarsall.bat" set "Q27_VCVARS=%ProgramFiles%\Microsoft Visual Studio\%%v\%%e\VC\Auxiliary\Build\vcvarsall.bat"
 :have_vs
 if not defined Q27_VCVARS (
   echo Visual Studio 2022 not found. Set Q27_VCVARS to its vcvarsall.bat.
@@ -26,6 +27,9 @@ if not exist "%Q27_CUDA%\bin\nvcc.exe" (
 set "CUDA_PATH=%Q27_CUDA%"
 set "CUDAToolkit_ROOT=%Q27_CUDA%"
 set "PATH=%Q27_CUDA%\bin;%Q27_CUDA%\bin\x64;%PATH%"
+rem CMake and Ninja: the portable copies of tools\setup-toolchain.ps1 when none is on PATH
+where cmake >nul 2>nul || if exist "%LOCALAPPDATA%\Programs\CMake\bin\cmake.exe" set "PATH=%LOCALAPPDATA%\Programs\CMake\bin;%PATH%"
+where ninja >nul 2>nul || if exist "%LOCALAPPDATA%\Programs\Ninja\ninja.exe" set "PATH=%LOCALAPPDATA%\Programs\Ninja;%PATH%"
 
 if not defined Q27_LLAMA_BIN set "Q27_LLAMA_BIN=%~dp0..\..\qwen38_27\bin-parches"
 if not defined Q27_LLAMA_SRC set "Q27_LLAMA_SRC=%~dp0..\..\llama-rig2"
