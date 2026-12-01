@@ -289,10 +289,17 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ x, const float* __r
                                    const int* __restrict__ in_plane, float* __restrict__ y, int C, int T, bool snapshots,
                                    int n_norm_heads, float eps, const float* __restrict__ a, const float* __restrict__ b,
                                    const float* __restrict__ ssm_a, const float* __restrict__ dt_bias, float* __restrict__ g,
-                                   float* __restrict__ beta, int H, const void* pf, size_t pf_bytes) {
+                                   float* __restrict__ beta, int H, const void* pf, size_t pf_bytes, SeqTab tb) {
   pdl_wait();
   pdl_trigger();
-  if (pf && threadIdx.x < 32) l2_prefetch_range(pf, pf_bytes, blockIdx.x * 32 + threadIdx.x, gridDim.x * 32);
+  if (pf && threadIdx.x < 32 && blockIdx.y == 0) l2_prefetch_range(pf, pf_bytes, blockIdx.x * 32 + threadIdx.x, gridDim.x * 32);
+  if (tb.bslot) {  // batch sequence blockIdx.y: its slot's planes, its rows
+    const int bq = blockIdx.y, sl = tb.bslot[bq];
+    planes = (float*)tb.p0[sl];
+    in_plane = tb.plane + sl;
+    x += (size_t)bq * T * C; y += (size_t)bq * T * C;
+    a += (size_t)bq * T * H; b += (size_t)bq * T * H; g += (size_t)bq * T * H; beta += (size_t)bq * T * H;
+  }
   __shared__ float sy[4][128];
   __shared__ float sscale[4];
   const int head = blockIdx.x, tid = threadIdx.x;
@@ -484,9 +491,16 @@ __global__ void l2norm_heads_kernel(float* x, int n, int heads, int T, int strid
 __global__ void gdn_step_kernel(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                 int stride, const float* __restrict__ g, const float* __restrict__ beta,
                                 float* __restrict__ planes, const int* __restrict__ in_plane, float* __restrict__ o, int H,
-                                int HK, int T, float scale, bool snapshots, bool flip) {
+                                int HK, int T, float scale, bool snapshots, bool flip, SeqTab tb) {
   pdl_wait();
   pdl_trigger();
+  if (tb.bslot) {  // batch sequence blockIdx.z: its slot's planes, its rows
+    const int bq = blockIdx.z, sl = tb.bslot[bq];
+    planes = (float*)tb.p0[sl];
+    in_plane = tb.plane + sl;
+    q += (size_t)bq * T * stride; k += (size_t)bq * T * stride; v += (size_t)bq * T * stride;
+    g += (size_t)bq * T * H; beta += (size_t)bq * T * H; o += (size_t)bq * T * H * 128;
+  }
   const int h = blockIdx.x;
   const int lane = threadIdx.x;
   const int col = blockIdx.y * blockDim.y + threadIdx.y;
@@ -622,15 +636,24 @@ __global__ void attn_prep_kernel(const float* __restrict__ qg, const float* __re
                                  const float* __restrict__ q_norm, const float* __restrict__ k_norm, float* __restrict__ qn,
                                  void* __restrict__ kcache, void* __restrict__ vcache, const int* __restrict__ dpos0,
                                  float eps, float theta_scale, int nqh, int nkvh, int n_ctx, bool q8, const void* pf,
-                                 size_t pf_bytes, const int* __restrict__ rope3, const int* __restrict__ rdelta) {
+                                 size_t pf_bytes, const int* __restrict__ rope3, const int* __restrict__ rdelta, SeqTab tb,
+                                 int T) {
   pdl_wait();
   pdl_trigger();
   if (pf && threadIdx.x < 32) {
     const int nb = gridDim.x * gridDim.y, b = blockIdx.y * gridDim.x + blockIdx.x;
     l2_prefetch_range(pf, pf_bytes, b * 32 + threadIdx.x, nb * 32);
   }
-  const int tok = blockIdx.y;
-  const int pos = *dpos0 + tok;  // cache row
+  const int tok = blockIdx.y;  // row of the pass
+  int bq = 0, ti = tok;
+  if (tb.bslot) {  // batch sequence of this row: its slot's caches, rows and RoPE delta
+    bq = tok / T; ti = tok % T;
+    const int sl = tb.bslot[bq];
+    kcache = tb.p0[sl]; vcache = tb.p1[sl];
+    n_ctx = tb.nctx[sl];
+    rdelta = tb.delta + sl;
+  }
+  const int pos = dpos0[bq] + ti;  // cache row
   const int hb = blockIdx.x;   // 0..nqh-1 q heads, then nkvh k heads
   const int d = threadIdx.x;   // 0..255
   const bool isq = hb < nqh;
@@ -765,7 +788,25 @@ void gdn_conv_l2(const float* x, const float* w, float* planes, const int* in_pl
                  float* beta, int H, cudaStream_t s, const void* pf, size_t pf_bytes) {
   if (C % 128 || C / 128 - n_norm_heads != H) throw std::runtime_error("gdn_conv_l2: bad shape");
   launch_k(gdn_conv_l2_kernel, C / 128, 128, 0, s, x, w, planes, in_plane, y, C, T, snapshots, n_norm_heads, eps, a, b, ssm_a,
-                                             dt_bias, g, beta, H, pf, pf_bytes);
+                                             dt_bias, g, beta, H, pf, pf_bytes, SeqTab{});
+}
+void gdn_conv_l2_b(const float* x, const float* w, const SeqTab& tb, int B, float* y, int C, int T, bool snapshots, int n_norm_heads,
+                   float eps, const float* a, const float* b, const float* ssm_a, const float* dt_bias, float* g, float* beta, int H,
+                   cudaStream_t s, const void* pf, size_t pf_bytes) {
+  if (C % 128 || C / 128 - n_norm_heads != H || !tb.bslot || B < 1 || B > kMaxSeqs || T > 4)
+    throw std::runtime_error("gdn_conv_l2_b: bad shape");
+  launch_k(gdn_conv_l2_kernel, dim3(C / 128, B), 128, 0, s, x, w, (float*)nullptr, (const int*)nullptr, y, C, T, snapshots,
+           n_norm_heads, eps, a, b, ssm_a, dt_bias, g, beta, H, pf, pf_bytes, tb);
+}
+namespace {
+__global__ void set_planes_kernel(const int* bslot, int B, int* plane, int v) {
+  pdl_wait();
+  pdl_trigger();
+  if ((int)threadIdx.x < B) plane[bslot[threadIdx.x]] = v;
+}
+}  // namespace
+void set_planes_b(const int* bslot, int B, int* plane, int v, cudaStream_t s) {
+  launch_k(set_planes_kernel, 1, 32, 0, s, bslot, B, plane, v);
 }
 
 void ar_add(float* x, const float* partial, int n, __nv_bfloat16* host_mine, const __nv_bfloat16* host_other, int* flag_mine,
@@ -832,7 +873,7 @@ void gdn_step(const float* q, const float* k, const float* v, int stride, const 
     return;
   }
   launch_k(gdn_step_kernel, dim3(H, 128 / 4), dim3(32, 4), 0, s, q, k, v, stride, g, beta, planes, in_plane, o, H, HK, T, scale,
-                                                           snapshots, flip);
+                                                           snapshots, flip, SeqTab{});
 }
 void gated_rmsnorm(const float* o, const float* w, const float* z, float* y, int n, int heads, float eps, cudaStream_t s) {
   launch_k(gated_rmsnorm_kernel, heads, 128, 0, s, o, w, z, y, n, eps);
@@ -842,6 +883,19 @@ void attn_prep(const float* qg, const float* k, const float* v, const float* q_n
                void* kcache, void* vcache, const int* pos0, int T, float eps, float theta_scale, int nqh, int nkvh,
                int n_ctx, bool q8, cudaStream_t s, const void* pf, size_t pf_bytes, const int* rope3, const int* rdelta) {
   launch_k(attn_prep_kernel, dim3(nqh + nkvh, T), 256, 0, s, qg, k, v, q_norm, k_norm, qn, kcache, vcache, pos0, eps, theta_scale,
-                                                       nqh, nkvh, n_ctx, q8, pf, pf_bytes, rope3, rdelta);
+                                                       nqh, nkvh, n_ctx, q8, pf, pf_bytes, rope3, rdelta, SeqTab{}, T);
+}
+void attn_prep_b(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* qn,
+                 const SeqTab& tb, int B, const int* pos0, int T, float eps, float theta_scale, int nqh, int nkvh, bool q8,
+                 cudaStream_t s, const void* pf, size_t pf_bytes) {
+  if (!tb.bslot || B < 1 || B > kMaxSeqs) throw std::runtime_error("attn_prep_b: bad batch");
+  launch_k(attn_prep_kernel, dim3(nqh + nkvh, B * T), 256, 0, s, qg, k, v, q_norm, k_norm, qn, (void*)nullptr, (void*)nullptr, pos0,
+           eps, theta_scale, nqh, nkvh, 0, q8, pf, pf_bytes, (const int*)nullptr, (const int*)nullptr, tb, T);
+}
+void gdn_step_b(const float* q, const float* k, const float* v, int stride, const float* g, const float* beta, const SeqTab& tb,
+                int B, float* o, int H, int HK, int T, float scale, bool snapshots, cudaStream_t s) {
+  if (!tb.bslot || B < 1 || B > kMaxSeqs || T > 4) throw std::runtime_error("gdn_step_b: bad batch");
+  launch_k(gdn_step_kernel, dim3(H, 128 / 4, B), dim3(32, 4), 0, s, q, k, v, stride, g, beta, (float*)nullptr, (const int*)nullptr,
+           o, H, HK, T, scale, snapshots, false, tb);
 }
 }  // namespace q27

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gguf.h"
+#include "ops.h"
 #include "qmat.h"
 #include "sampling.h"
 
@@ -132,20 +133,34 @@ class Model {
   std::future<void> mtp_job_;
 };
 
-// Decode state for one sequence: KV caches and GDN states on each card, scratch, CUDA graphs per card.
+// Decode state for up to kMaxSeq sequences ("slots"): per slot, KV caches and GDN states on each card; shared scratch
+// and CUDA graphs per card. The single-sequence calls (prefill, feed, start, spec_step, the prompt-cache copies) work
+// on the slot chosen with select(); spec_step_batch() runs one speculative step for several slots in one pass, so the
+// weights are read once for all of them.
 class Decoder {
  public:
   static constexpr int kMaxT = 4;
   static constexpr int kDrafts = 3;
-  // kv_q8: KV cache in q8_0 instead of f16 (option, changes numerics slightly).
+  static constexpr int kMaxSeq = kMaxSeqs;          // slots decoded in one pass (ops.h)
+  static constexpr int kMaxRows = kMaxT * kMaxSeq;  // rows of one pass
+  // kv_q8: KV cache in q8_0 instead of f16 (option, changes numerics slightly). One slot of n_ctx rows.
   Decoder(const Model& m, int n_ctx, bool kv_q8 = false);
+  // One slot per entry of slot_ctx (cache rows of each slot), at most kMaxSeq.
+  Decoder(const Model& m, const std::vector<int>& slot_ctx, bool kv_q8 = false);
   ~Decoder();
-  void reset();
+  int n_slots() const { return (int)hs_.size(); }
+  // The slot the single-sequence calls work on (default 0).
+  void select(int slot);
+  int slot() const { return cur_; }
+  void reset();  // the current slot: empty sequence
 
   // ---- plain passes (no MTP), used by the logit test
   // Run T (1 or 4) tokens at positions pos .. pos+T-1 (pos = number of tokens already in the state).
   void step(const int* tokens, int T, int pos);
   void step(int token, int pos) { step(&token, 1, pos); }
+  // Test hook: one target pass for B distinct slots, T (1 or 4) given tokens each: slot slots[b] reads
+  // tokens[b*T .. b*T+T) at positions pos[b] ..; then logits_to_host(out, b*T + t) is row t of slot b. No MTP pass.
+  void step_batch(const int* slots, int B, const int* tokens, int T, const int* pos);
   // Copy the logits of token t of the last pass (all vocab slices) to host memory.
   void logits_to_host(float* out, int t = 0);
   bool use_graph = true;
@@ -166,10 +181,15 @@ class Decoder {
   // one-hot draft distribution, and the MTP draft passes are skipped. Both keep the target distribution exactly
   // (the drafts depend only on earlier tokens).
   int spec_step(int* out, const int* look = nullptr);
+  // One speculative step for B distinct slots (each started and with room for 2 * kMaxT more rows) in one pass:
+  // out[b][0 .. n[b]) = the tokens emitted for slots[b]. Same per-slot rules as spec_step (MTP drafts).
+  void spec_step_batch(const int* slots, int B, int (*out)[kMaxT], int* n);
   // Debug (draft statistics): for the drafts of the last step, the top-1 probability of each draft row and the
   // draft probability of the drawn token (card 0's copy).
   void draft_info(float* top1, float* pdraw);
-  int n_ctx() const { return n_ctx_; }
+  int n_ctx() const { return S().n_ctx; }
+  int n_ctx(int slot) const { return hs_[slot].n_ctx; }
+  int position(int slot) const { return hs_[slot].pos; }
   // KV cache bytes per token on a card (its attention layers + the MTP layer on the last card, K and V); without an
   // argument the largest over the cards (the size of the per-card host buffers).
   static size_t kv_bytes_per_token(const Model& m, bool kv_q8 = false);
@@ -195,7 +215,7 @@ class Decoder {
   // Cache rows minus RoPE positions for text rows (an image of nx * ny rows advances the position by max(nx, ny)).
   // Decode passes and prefill rows without rope3 use position = cache row - delta.
   void set_rope_delta(int delta);
-  int rope_delta() const { return rope_delta_; }
+  int rope_delta() const { return S().rope_delta; }
   static constexpr int kPrefillMin = 16;
   int max_batch() const { return pmb_; }
   // Tokens the server passes to one prefill() call between cancel checks: 2048, or 8 batches with the layer split
@@ -238,35 +258,75 @@ class Decoder {
     int counter;    // RNG counter
   };
   enum Kind { kT1 = 0, kT4, kM1, kM4, kFirst, kStep, kLook, kKinds };
+  // KV caches and GDN states of one slot on one card.
+  struct SlotMem {
+    std::vector<void*> kc, vc;            // per attention layer, see kv_cache_bytes (ops.h)
+    void *mkc = nullptr, *mvc = nullptr;  // MTP KV cache (last card)
+    std::vector<float*> conv_st, ssm_st;  // per GDN layer, 4 planes each
+  };
   struct Rank {
     const Shard* sh = nullptr;
     cudaStream_t s = nullptr;
     std::vector<void*> allocs;
-    std::vector<void*> kc, vc;            // per attention layer, see kv_cache_bytes (ops.h)
-    void *mkc = nullptr, *mvc = nullptr;  // MTP KV cache
-    std::vector<float*> conv_st, ssm_st;  // per GDN layer, 4 planes each
+    std::vector<SlotMem> sm;              // per slot
+    // The current slot's caches and states (select()): used by prefill and the prompt-cache copies.
+    std::vector<void*> kc, vc;
+    void *mkc = nullptr, *mvc = nullptr;
+    std::vector<float*> conv_st, ssm_st;
     float *x, *h, *m_out, *qkv, *z, *ab, *g, *beta, *conv, *o, *y, *qg, *k, *v, *qn, *fg, *fu, *act, *logits;
     float *hfin, *hrows, *mtp_h, *pend_h, *cat;
-    float* ef;         // q8 wire error feedback [kMaxT][n_embd]
+    float* ef;         // q8 wire error feedback [kMaxRows][n_embd]
     unsigned long long* tprof = nullptr;  // Q27_SUMPROF=1: sum phase times per exchange index (ArArgs::tprof)
     int8_t* xq;
     float* xd;
-    int* dtok;         // device: tokens [kMaxT]
-    int* dpos;         // device: position of the first token
-    int* dplane;       // device: GDN state plane to read
-    int* ddelta;       // device: rope delta (cache row - position)
-    int* hin;          // pinned host staging: tokens [kMaxT], pos
+    int* dtok;         // device: tokens [kMaxRows] (row b * T + t)
+    int* dpos;         // device: position of the first token of each batch sequence [kMaxSeq]
+    int* dplane;       // device: GDN state plane to read (current slot: plane_s + slot)
+    int* ddelta;       // device: rope delta (cache row - position) (current slot: delta_s + slot)
+    int* hin;          // pinned host staging: tokens [kMaxRows], then positions [kMaxSeq]
     int* hlook;        // pinned host staging: lookup drafts [kDrafts] (spec_step with look)
     int* dlook;        // device copy of hlook
     int* dstep;        // device: exchanges counter (one per graph)
-    DState* st;        // device: speculative state
-    CandRow* pc;       // device: target candidates [4]
-    CandRow* qc;       // device: draft candidates [kDrafts]
-    cudaGraphExec_t graph[kKinds] = {};
+    DState* st;        // device: speculative state of the current slot (st_s + slot)
+    CandRow* pc;       // device: target candidates [kMaxRows]
+    CandRow* qc;       // device: draft candidates [kMaxSeq][kDrafts]
+    // per-slot device state and tables (index = slot)
+    int* plane_s;      // [kMaxSeq] GDN input plane
+    int* delta_s;      // [kMaxSeq] RoPE delta
+    int* nctx_s;       // [kMaxSeq] cache rows
+    DState* st_s;      // [kMaxSeq] speculative state
+    float* pend_s;     // [kMaxSeq][n_embd] MTP input hidden of the pending token
+    SampleParams* sp_s;  // [kMaxSeq] sampling parameters
+    void** tkc;        // [attention layers][kMaxSeq] K caches; tvc likewise
+    void** tvc;
+    void** tmkc;       // [kMaxSeq] MTP K caches; tmvc likewise
+    void** tmvc;
+    void** tconv;      // [GDN layers][kMaxSeq] conv planes; tssm likewise
+    void** tssm;
+    int* bslot;        // device [kMaxSeq]: slot of each batch sequence of the pass
+    int* hb;           // pinned staging of bslot (each graph copies it first)
+    cudaGraphExec_t graph[kKinds][kMaxSeq] = {};
     cudaStream_t s2 = nullptr;                       // second branch for independent GEMVs (Q27_BRANCH)
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
-    int prof_a[kKinds] = {}, prof_b[kKinds] = {};  // time-stamp slots of each captured graph (Q27_PROF)
+    int prof_a[kKinds] = {}, prof_b[kKinds] = {};  // time-stamp slots of each captured graph (Q27_PROF, B = 1)
   };
+  // Host view of a slot.
+  struct SlotHost {
+    int n_ctx = 0;
+    int pos = 0;           // tokens in the target caches
+    int last_n = 0;        // tokens emitted by the last start / spec_step (0 after other passes)
+    int rope_delta = 0;
+    int row0 = 0;          // first row of this slot in its last verify pass (keep_from_last_step)
+    bool pp_stale = false; // pipeline split: only the last card knows the accepted GDN plane
+  };
+  std::vector<SlotHost> hs_;
+  int cur_ = 0;
+  SlotHost& S() { return hs_[cur_]; }
+  const SlotHost& S() const { return hs_[cur_]; }
+  SeqTab tab_attn(const Rank& R, int ia) const;
+  SeqTab tab_mtp(const Rank& R) const;
+  SeqTab tab_gdn(const Rank& R, int ig, bool ssm) const;
+  void init(const std::vector<int>& slot_ctx);
   // Prefill buffers per card, for up to pmb_ tokens.
   struct PRank {
     int* tok = nullptr;    // device [pmb]
@@ -296,26 +356,22 @@ class Decoder {
     float *xd = nullptr, *xs = nullptr;
   };
   const Model& m_;
-  int n_ctx_;
   bool kv_q8_ = false;
   std::vector<Rank> r_;
   bool warm_ = false;
-  SampleParams sp_;
+  SampleParams sp_;                   // unused by the graphs (per-slot parameters live in sp_s)
   // shared host memory for the cross-card exchanges
   __nv_bfloat16* ar_data_ = nullptr;  // [2 slots][2 ranks][kArMax]
-  int* ar_flags_ = nullptr;           // [2 slots][2 ranks][4 blocks * 32]
+  int* ar_flags_ = nullptr;           // [2 slots][2 ranks][kMaxRows rows * 32]
   int* ar_err_ = nullptr;
   CandMailbox mb_{};
-  int* emit_host_ = nullptr;          // pinned, mapped: n_emit, emit[4] (written by card 0)
-  int hpos_ = 0;
-  static constexpr int kArMax = kMaxT * 5120;
+  int* emit_host_ = nullptr;          // pinned, mapped: per batch sequence [8]: n_emit, emit[4] (written by the emitter card)
+  static constexpr int kArMax = kMaxRows * 5120;
   // Exchanges per graph: 128 target sums + catch-up (2) + first/step sampling and drafts.
   static constexpr int kNex = 160;
 
   std::vector<PRank> pr_;
   int pmb_ = 2048;  // prompt batch (Q27_PREFILL_BATCH); 2048: +18% prompt t/s against 512, +546 MB per card
-  int last_n_ = 0;                  // tokens emitted by the last start / spec_step (0 after other passes)
-  int rope_delta_ = 0;
   const int* batch_rope_ = nullptr;  // host rope3 rows of the current prefill batch (or null)
   std::vector<float*> img_;          // per card: image embeddings [img_cap_][n_embd]
   int img_cap_ = 0;
@@ -332,19 +388,19 @@ class Decoder {
   int* pex2_flags_ = nullptr;           // [2 halves][2 slots][2 ranks][32]
   std::vector<int> gdn_idx_, attn_idx_; // layer -> GDN state index / KV cache index
   // ---- pipeline split (Model::pp())
-  // Decode: channel c < n_cards-1 carries the residual stream of card c to card c+1 (kMaxT x n_embd floats, then the
-  // position and GDN plane); channel n_cards-1 carries the verify inputs from the last card to card 0 (4 tokens,
-  // position, plane). Mapped host memory; a flag per channel holds the step counter of the message (dstep + 1).
+  // Decode: channel c < n_cards-1 carries the residual stream of card c to card c+1 (B*T x n_embd floats, then the
+  // positions and GDN planes of the batch sequences); channel n_cards-1 carries the verify inputs from the last card to
+  // card 0 (4 tokens, position and plane per batch sequence). Mapped host memory; a flag per channel holds the step
+  // counter of the message (dstep + 1).
   float* pp_data_ = nullptr;          // [n_cards][kPpSlot]
   int* pp_flags_ = nullptr;           // [n_cards][32]
   int* pp_err_ = nullptr;
-  static constexpr int kPpSlot = kMaxT * 5120 + 16;
-  void pp_send(int ri, int T);        // card ri -> ri+1: x (T rows), dpos, dplane
-  void pp_recv(int ri, int T);        // card ri <- ri-1
-  void pp_send_in(int ri);            // last card -> card 0: dtok[4], dpos, dplane
-  void pp_recv_in(int ri);
-  bool pp_stale_ = false;             // after spec_step: only the last card knows the accepted GDN plane
-  void pp_sync_planes();
+  static constexpr int kPpSlot = kMaxRows * 5120 + 64;
+  void pp_send(int ri, int T, int B);  // card ri -> ri+1: x (B*T rows), dpos[B], planes of the batch slots
+  void pp_recv(int ri, int T, int B);  // card ri <- ri-1
+  void pp_send_in(int ri, int B);      // last card -> card 0: dtok[4B], dpos[B], planes
+  void pp_recv_in(int ri, int B);
+  void pp_sync_planes();               // the current slot's plane from the last card to the others (if stale)
   // Prompt reading: card by card; the residual stream of the batch moves through a pinned host buffer.
   float* pp_xfer_ = nullptr;          // [pmb][n_embd]
   std::vector<cudaEvent_t> ev_pp_;    // per card: its rows are in pp_xfer_
@@ -370,17 +426,22 @@ class Decoder {
 
   template <class T> T* alloc(Rank& r, size_t n);
   void warmup();
-  void run(Kind k);   // launch graph k on every card (capture on first use) and wait
-  void enqueue(int ri, Kind k, bool with_sums);
-  void forward(int ri, int T, bool snaps, bool set_plane, int& ix, bool with_sums);
-  void mtp_forward(int ri, int T, bool logits, int& ix, bool with_sums);
+  void reset_slot(int slot);
+  // Launch graph (k, B) on every card (capture on first use) and wait; the batch slots are in each Rank's hb.
+  void run(Kind k, int B = 1);
+  void enqueue(int ri, Kind k, int B, bool with_sums);
+  // Passes over B batch sequences of T rows each (rows b * T + t).
+  void forward(int ri, int T, int B, bool snaps, bool set_plane, int& ix, bool with_sums);
+  void mtp_forward(int ri, int T, int B, bool logits, int& ix, bool with_sums);
   // Layer parts. Each starts from the q8_1 input (xq, xd) of its normed input and ends with the sum of its
   // output into x and the next RMSNorm (weight next_w, f32 copy to next_h if not null, q8_1 to xq, xd).
-  void attn_layer(int ri, const Layer& L, void* kc, void* vc, int T, int& ix, bool with_sums);
+  void attn_layer(int ri, const Layer& L, const SeqTab& tb, int T, int B, int& ix, bool with_sums);
   // next: the GEMV that follows the sum; its weights are prefetched into L2 during the cross-card wait.
-  void ffn(int ri, const Layer& L, int T, int& ix, bool with_sums, const float* next_w, float* next_h, const QMat* next);
-  void sum_norm(int ri, const float* partial, int T, int& ix, bool with_sums, const float* w, float* h, const QMat* next);
-  void candidates(int ri, const float* logits, int rows, bool draft, CandRow* out, int& ix, bool with_sums);
+  void ffn(int ri, const Layer& L, int rows, int& ix, bool with_sums, const float* next_w, float* next_h, const QMat* next);
+  void sum_norm(int ri, const float* partial, int rows, int& ix, bool with_sums, const float* w, float* h, const QMat* next);
+  // rows_per_seq: rows of each batch sequence (their sampling parameters); row r goes to out[r * out_stride].
+  void candidates(int ri, const float* logits, int rows, int rows_per_seq, bool draft, CandRow* out, int out_stride, int& ix,
+                  bool with_sums);
   void upload_inputs(Rank& R);
   std::string ph_;                    // label prefix of the time stamps (Q27_PROF)
   bool ef_first_ = true;              // the next decode sum is the first of its pass (q8 wire error feedback)

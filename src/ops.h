@@ -9,6 +9,20 @@
 
 namespace q27 {
 
+constexpr int kMaxSeqs = 4;  // sequences in one batched decode pass (workspaces are sized for this many)
+
+// Batched decode: B sequences in one pass, rows r = b * T + t (T rows per sequence). Each sequence keeps its own KV
+// caches and GDN states, reached through per-slot tables: batch sequence b uses slot bslot[b]. A null bslot means one
+// sequence with the pointers passed directly (prefill, tests); then the kernels behave as before.
+struct SeqTab {
+  const int* bslot = nullptr;  // [B] device: slot of each batch sequence
+  void* const* p0 = nullptr;   // [slots] device: K cache (attention) or GDN planes of each slot
+  void* const* p1 = nullptr;   // [slots] device: V cache of each slot
+  const int* plane = nullptr;  // [slots] device: GDN input plane of each slot
+  const int* nctx = nullptr;   // [slots] device: cache rows of each slot
+  const int* delta = nullptr;  // [slots] device: RoPE delta (cache row - position) of each slot
+};
+
 // y = x * rsqrt(mean(x^2) + eps) * w, for `rows` rows of n values (w has n values).
 // Output rows are ystride values apart (0 = n).
 void rmsnorm(const float* x, const float* w, float* y, int n, int rows, float eps, cudaStream_t s, int ystride = 0);
@@ -46,6 +60,9 @@ void l2norm_heads(float* x, int n, int heads, int T, int stride, float eps, cuda
 // flip (prefill, any T): no snapshots; the final state goes to plane (*in_plane == 0 ? 1 : 0).
 void gdn_step(const float* q, const float* k, const float* v, int stride, const float* g, const float* beta, float* planes,
               const int* in_plane, float* o, int H, int HK, int T, float scale, bool snapshots, cudaStream_t s, bool flip = false);
+// Batched: B sequences of T tokens; planes and input plane of each from tb (p0 = planes, plane).
+void gdn_step_b(const float* q, const float* k, const float* v, int stride, const float* g, const float* beta, const SeqTab& tb,
+                int B, float* o, int H, int HK, int T, float scale, bool snapshots, cudaStream_t s);
 // y_h = (rms_norm_128(o_h) * w) * silu(z_h), over `heads` heads (T*H).
 void gated_rmsnorm(const float* o, const float* w, const float* z, float* y, int n, int heads, float eps, cudaStream_t s);
 void set_int(int* p, int v, cudaStream_t s);
@@ -63,11 +80,18 @@ void attn_prep(const float* qg, const float* k, const float* v, const float* q_n
                void* kcache, void* vcache, const int* pos0, int T, float eps, float theta_scale, int nqh, int nkvh,
                int n_ctx, bool q8, cudaStream_t s, const void* pf = nullptr, size_t pf_bytes = 0,
                const int* rope3 = nullptr, const int* rdelta = nullptr);
+// Batched: B sequences of T tokens, sequence b at positions pos0[b] + t, caches / rows / delta of its slot from tb.
+void attn_prep_b(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* qn,
+                 const SeqTab& tb, int B, const int* pos0, int T, float eps, float theta_scale, int nqh, int nkvh, bool q8,
+                 cudaStream_t s, const void* pf = nullptr, size_t pf_bytes = 0);
 // o[t][h] = softmax((q . K) * scale) V over positions 0..pos0+t, KV head h / 6; then o *= sigmoid(gate).
 // Tensor-core split-KV kernel (src/attn.cu); T = 1..4. With xq != null the result goes to q8_1 (xq, xd)
 // instead of o.
 void attn_decode(const float* qn, const float* qg, const void* kcache, const void* vcache, float* o, int8_t* xq, float* xd,
                  const int* pos0, int T, float kq_scale, int nqh, int nkvh, int n_ctx, bool q8, cudaStream_t s);
+// Batched: B sequences of T query tokens (rows b * T + t), sequence b over its slot's caches (tb) up to pos0[b] + t.
+void attn_decode_b(const float* qn, const float* qg, const SeqTab& tb, int B, float* o, int8_t* xq, float* xd, const int* pos0,
+                   int T, float kq_scale, int nqh, int nkvh, bool q8, cudaStream_t s);
 // Prefill: M query tokens at positions *pos0 .. *pos0+M-1 (their K/V already in the cache), causal.
 // o [M][nqh][256] f32 (gate applied). P V accumulates in f16 with llama.cpp's max offset (as its prefill FA).
 // depth_hint (host copy of *pos0, or -1): lets the int8 kernel split long position ranges over more CTAs.
@@ -115,6 +139,12 @@ void gated_rmsnorm_q8(const float* o, const float* w, const float* z, int8_t* xq
 void gdn_conv_l2(const float* x, const float* w, float* planes, const int* in_plane, float* y, int C, int T, bool snapshots,
                  int n_norm_heads, float eps, const float* a, const float* b, const float* ssm_a, const float* dt_bias, float* g,
                  float* beta, int H, cudaStream_t s, const void* pf = nullptr, size_t pf_bytes = 0);
+// Batched: B sequences of T tokens; conv planes and input plane of each from tb (p0 = planes, plane).
+void gdn_conv_l2_b(const float* x, const float* w, const SeqTab& tb, int B, float* y, int C, int T, bool snapshots, int n_norm_heads,
+                   float eps, const float* a, const float* b, const float* ssm_a, const float* dt_bias, float* g, float* beta, int H,
+                   cudaStream_t s, const void* pf = nullptr, size_t pf_bytes = 0);
+// plane[bslot[b]] = v for b < B (the GDN input plane of every batch sequence).
+void set_planes_b(const int* bslot, int B, int* plane, int v, cudaStream_t s);
 
 // ---- two cards
 // Wire format of the cross-card sums (Q27_WIRE): q8b16 (default: int8 + fp16 scale per 16 values, with error

@@ -113,7 +113,10 @@ int main(int argc, char** argv) try {
   for (auto& sh : model.shards) printf(", %.1f MiB on device %d", sh.vram_bytes / 1048576.0, sh.dev);
   printf("\n");
   if (model.hp().vocab != n_vocab) throw std::runtime_error("vocab mismatch");
-  Decoder dec(model, n_ctx + 8, Decoder::kv_q8_from_env());
+  // Q27_PPL_BATCH=B (2..4, T = 4, out "-"): B chunks at a time in B decoder slots (Decoder::step_batch), to check the
+  // batched passes against a single-sequence base file (Q27_KLD_BASE).
+  const int PB = getenv("Q27_PPL_BATCH") ? std::max(1, atoi(getenv("Q27_PPL_BATCH"))) : 1;
+  Decoder dec(model, std::vector<int>(PB, n_ctx + 8), Decoder::kv_q8_from_env());
   printf("KV cache: %s\n", dec.kv_q8() ? "q8_0" : "f16");
   const int nv = 2 * ((n_vocab + 1) / 2) + 4;
   std::vector<float> logits(n_vocab);
@@ -218,6 +221,49 @@ int main(int argc, char** argv) try {
   const int first = n_ctx / 2;
   double nll = 0; int count = 0;
   double step_ms = 0; int steps = 0;
+  if (PB > 1) {
+    if (T != 4 || std::string(argv[3]) != "-") throw std::runtime_error("Q27_PPL_BATCH needs T = 4 and out file -");
+    const std::streamoff rows_start = kin.is_open() ? (std::streamoff)kin.tellg() : 0;
+    const int rows_per_chunk = n_ctx - 1 - first;
+    std::vector<uint16_t> bl(nv);
+    for (int c0 = 0; c0 < n_chunk; c0 += PB) {
+      const int nb = std::min(PB, n_chunk - c0);
+      int slots[Decoder::kMaxSeq];
+      for (int b = 0; b < nb; b++) { slots[b] = b; dec.select(b); dec.reset(); }
+      for (int p = 0; p < n_ctx - 1; p += 4) {
+        int toks[Decoder::kMaxRows], pos[Decoder::kMaxSeq];
+        for (int b = 0; b < nb; b++) {
+          const int32_t* tk = ref.tokens.data() + (size_t)(c0 + b) * n_ctx;
+          for (int t = 0; t < 4; t++) toks[b * 4 + t] = p + t < n_ctx ? tk[p + t] : 0;
+          pos[b] = p;
+        }
+        auto ts = std::chrono::steady_clock::now();
+        dec.step_batch(slots, nb, toks, 4, pos);
+        step_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count(); steps++;
+        for (int b = 0; b < nb; b++) {
+          const int32_t* tk = ref.tokens.data() + (size_t)(c0 + b) * n_ctx;
+          for (int t = 0; t < 4; t++) {
+            const int q = p + t;
+            if (q < first || q >= n_ctx - 1) continue;
+            dec.logits_to_host(logits.data(), b * 4 + t);
+            nll += log_softmax(n_vocab, logits.data(), lp.data(), tk[q + 1]);
+            count++;
+            if (kin.is_open()) {
+              kin.seekg(rows_start + ((std::streamoff)(c0 + b) * rows_per_chunk + (q - first)) * nv * 2);
+              kin.read((char*)bl.data(), (size_t)nv * 2);
+              if (!kin) throw std::runtime_error("Q27_KLD_BASE file truncated");
+              kb.add(n_vocab, logits.data(), bl.data(), tk[q + 1]);
+            }
+          }
+        }
+      }
+      printf("[%d-%d] ppl %.4f  (%.2f ms per batched pass of %d)\n", c0 + 1, c0 + nb, exp(nll / count), step_ms / steps, nb);
+      fflush(stdout);
+    }
+    printf("final ppl %.4f over %d tokens\n", exp(nll / count), count);
+    if (kin.is_open()) kb.print("against Q27_KLD_BASE");
+    return 0;
+  }
   for (int c = 0; c < n_chunk; c++) {
     dec.reset();
     const int32_t* tk = ref.tokens.data() + (size_t)c * n_ctx;

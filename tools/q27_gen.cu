@@ -259,6 +259,202 @@ int main(int argc, char** argv) try {
     for (auto& h : H) cudaFreeHost(h);
     return 0;
   }
+  if (mode == "leak") {
+    // Isolation of the batch slots: slot 0 reads text A with forced 4-token passes (Decoder::step_batch) next to slot 1,
+    // which reads text B in one run and text C in another. Every kernel keeps the sequences apart (a GEMV column, an
+    // attention or GDN sequence reads only its own input), so slot 0's logits must be bit-identical in both runs.
+    // q27_gen <model> <tokens> <devices> <prompt> 0 leak
+    const RefFile ref = read_ref(argv[2]);
+    if ((size_t)3 * np > ref.tokens.size()) throw std::runtime_error("token file too short");
+    Model model(argv[1], devs);
+    Decoder dec(model, std::vector<int>(2, np + 64), Decoder::kv_q8_from_env());
+    const int V = model.hp().vocab;
+    auto run = [&](size_t other) {
+      std::vector<uint64_t> h;
+      for (int s = 0; s < 2; s++) { dec.select(s); dec.reset(); }
+      std::vector<float> lg(V);
+      const int slots[2] = {0, 1};
+      for (int p = 0; p + 4 <= np; p += 4) {
+        int toks[8], pos[2] = {p, p};
+        for (int t = 0; t < 4; t++) { toks[t] = ref.tokens[p + t]; toks[4 + t] = ref.tokens[other + p + t]; }
+        dec.step_batch(slots, 2, toks, 4, pos);
+        uint64_t x = 1469598103934665603ull;
+        for (int t = 0; t < 4; t++) {
+          dec.logits_to_host(lg.data(), t);
+          for (int j = 0; j < V; j++) { uint32_t u; memcpy(&u, &lg[j], 4); x = (x ^ u) * 1099511628211ull; }
+        }
+        h.push_back(x);
+      }
+      return h;
+    };
+    const std::vector<uint64_t> h1 = run((size_t)np), h2 = run((size_t)2 * np);
+    int diff = -1;
+    for (size_t i = 0; i < h1.size(); i++) if (h1[i] != h2[i]) { diff = (int)i; break; }
+    printf("leak test, %zu passes: slot 0 logits %s", h1.size(), diff < 0 ? "bit-identical whatever slot 1 reads\n" : "DIFFER");
+    if (diff >= 0) printf(" from pass %d (positions %d..%d)\n", diff, 4 * diff, 4 * diff + 3);
+    return 0;
+  }
+  if (mode == "batch") {
+    // Several sequences decoded together (Decoder::spec_step_batch) against each one alone (spec_step).
+    // q27_gen <model> <tokens> <devices> <prompt> <gen> batch [B=2]
+    // Slot b reads its own prompt (tokens [b * np, (b+1) * np) of the file). Greedy: the tokens of each slot must match
+    // its single-sequence run (the batched GEMVs only change the summation order, about 1e-6). Then production sampling:
+    // ms per step and total tokens per second, batched against one sequence at a time.
+    const int B = argc > 7 ? atoi(argv[7]) : 2;
+    const RefFile ref = read_ref(argv[2]);
+    if ((size_t)B * np > ref.tokens.size()) throw std::runtime_error("token file too short for the prompts");
+    Model model(argv[1], devs);
+    Decoder dec(model, std::vector<int>(B, np + ngen + 64), Decoder::kv_q8_from_env());
+    std::vector<std::vector<int>> prompts(B);
+    // BATCH_SAME=1: every slot reads the first prompt (the slots of one batch must then give the same greedy tokens)
+    const bool same = getenv("BATCH_SAME") && getenv("BATCH_SAME")[0] == '1';
+    for (int b = 0; b < B; b++) {
+      const size_t o = same ? 0 : (size_t)b * np;
+      prompts[b].assign(ref.tokens.begin() + o, ref.tokens.begin() + o + np);
+    }
+    // plain greedy decoding (one token per pass) of each slot: the reference tokens and the top-1 / top-2 logit gaps
+    const int V = model.hp().vocab;
+    std::vector<std::vector<int>> plain(B);
+    std::vector<std::vector<float>> gaps(B);
+    for (int b = 0; b < B; b++) {
+      dec.select(b);
+      dec.reset();
+      int p = 0;
+      while (p < np) { const int T = (np - p > 4) ? 4 : 1; dec.step(prompts[b].data() + p, T, p); p += T; }
+      std::vector<float> lg(V);
+      for (int i = 0; i < ngen; i++) {
+        dec.logits_to_host(lg.data(), 0);
+        const int t = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        float second = -1e30f;
+        for (int j = 0; j < V; j++) if (j != t && lg[j] > second) second = lg[j];
+        plain[b].push_back(t);
+        gaps[b].push_back(lg[t] - second);
+        dec.step(t, np + i);
+      }
+    }
+    // Logits check: the first verify pass of every slot, alone and in the batch (greedy, so the drafts are the same).
+    // After a step the logits rows hold the verify pass (the catch-up pass does not write them).
+    {
+      SampleParams sp;
+      sp.temp = 0.f;
+      std::vector<std::vector<float>> alone(B);
+      std::vector<std::vector<int>> toks_alone(B);
+      for (int b = 0; b < B; b++) {
+        dec.select(b);
+        dec.begin(prompts[b], sp);
+        int out[4];
+        const int n = dec.spec_step(out);
+        toks_alone[b].assign(out, out + n);
+        alone[b].resize((size_t)4 * V);
+        for (int t = 0; t < 4; t++) dec.logits_to_host(alone[b].data() + (size_t)t * V, t);
+      }
+      int slots[Decoder::kMaxSeq];
+      for (int b = 0; b < B; b++) { slots[b] = b; dec.select(b); dec.begin(prompts[b], sp); }
+      int out[Decoder::kMaxSeq][Decoder::kMaxT], cnt[Decoder::kMaxSeq];
+      dec.spec_step_batch(slots, B, out, cnt);
+      std::vector<float> lg(V);
+      for (int b = 0; b < B; b++) {
+        double md = 0, mx = 0, kld = 0;
+        // rows 0 .. n-1 read the same tokens in both runs (the pending token and the accepted drafts); later rows read
+        // rejected drafts, which may differ
+        const int rows = std::min(cnt[b], (int)toks_alone[b].size());
+        for (int t = 0; t < rows; t++) {
+          dec.logits_to_host(lg.data(), 4 * b + t);
+          const float* a = alone[b].data() + (size_t)t * V;
+          double ma = -1e30, mb = -1e30;
+          for (int j = 0; j < V; j++) {
+            md = std::max(md, (double)fabsf(lg[j] - a[j]));
+            mx = std::max(mx, (double)fabsf(lg[j]));
+            ma = std::max(ma, (double)a[j]);
+            mb = std::max(mb, (double)lg[j]);
+          }
+          double sa = 0, sb = 0;
+          for (int j = 0; j < V; j++) { sa += exp(a[j] - ma); sb += exp(lg[j] - mb); }
+          double k = 0;  // KL(alone || batched)
+          for (int j = 0; j < V; j++) {
+            const double pa = exp(a[j] - ma) / sa;
+            if (pa > 0) k += pa * ((a[j] - ma - log(sa)) - (lg[j] - mb - log(sb)));
+          }
+          kld += k;
+        }
+        const bool same_toks = cnt[b] == (int)toks_alone[b].size() && std::equal(out[b], out[b] + cnt[b], toks_alone[b].begin());
+        printf("logits check slot %d: first verify pass alone vs batched, %d rows: mean KLD %.6f, max abs diff %.4f (max |logit| %.1f), "
+               "tokens %s\n", b, rows, rows ? kld / rows : 0.0, md, mx, same_toks ? "same" : "different");
+      }
+    }
+    for (const float temp : {0.f, 1.f}) {
+      SampleParams sp;
+      sp.temp = temp;
+      // one sequence at a time
+      std::vector<std::vector<int>> single(B);
+      double single_ms = 0;
+      int single_steps = 0;
+      for (int b = 0; b < B; b++) {
+        dec.select(b);
+        sp.seed = 7 + b;
+        single[b].push_back(dec.begin(prompts[b], sp));
+        const auto t0 = clk::now();
+        while ((int)single[b].size() < ngen) {
+          int out[4];
+          const int n = dec.spec_step(out);
+          for (int i = 0; i < n; i++) single[b].push_back(out[i]);
+          single_steps++;
+        }
+        single_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        single[b].resize(ngen);
+      }
+      // all together
+      std::vector<std::vector<int>> batched(B);
+      for (int b = 0; b < B; b++) {
+        dec.select(b);
+        sp.seed = 7 + b;
+        batched[b].push_back(dec.begin(prompts[b], sp));
+      }
+      int steps = 0;
+      const auto t0 = clk::now();
+      for (;;) {
+        int slots[Decoder::kMaxSeq], nb = 0;
+        for (int b = 0; b < B; b++)
+          if ((int)batched[b].size() < ngen) slots[nb++] = b;
+        if (nb == 0) break;
+        int out[Decoder::kMaxSeq][Decoder::kMaxT], cnt[Decoder::kMaxSeq];
+        dec.spec_step_batch(slots, nb, out, cnt);
+        for (int i = 0; i < nb; i++)
+          for (int k = 0; k < cnt[i]; k++) batched[slots[i]].push_back(out[i][k]);
+        steps++;
+      }
+      const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+      int total = 0;
+      for (int b = 0; b < B; b++) {
+        batched[b].resize(ngen);
+        total += ngen - 1;
+        int diff = -1;
+        for (int i = 0; i < ngen; i++) if (single[b][i] != batched[b][i]) { diff = i; break; }
+        if (temp == 0.f)
+          printf("greedy slot %d: single vs batched over %d tokens: %s", b, ngen, diff < 0 ? "IDENTICAL" : "DIFFERENT");
+        else
+          printf("sampled slot %d (seed %d): single vs batched over %d tokens: %s", b, 7 + b, ngen, diff < 0 ? "same tokens" : "different");
+        if (diff >= 0) printf(" (first difference at %d: %d vs %d)", diff, single[b][diff], batched[b][diff]);
+        if (temp == 0.f) {  // against plain decoding, with the logit gap where they part
+          auto first_diff = [&](const std::vector<int>& v) { for (int i = 0; i < ngen; i++) if (v[i] != plain[b][i]) return i; return -1; };
+          const int ds = first_diff(single[b]), db = first_diff(batched[b]);
+          printf(" | vs plain: single %d, batched %d", ds, db);
+          if (db >= 0) printf(" (plain gap there %.5f)", gaps[b][db]);
+          if (ds >= 0) printf(" (single: plain gap there %.5f)", gaps[b][ds]);
+          if (same && b > 0) {
+            int d0 = -1;
+            for (int i = 0; i < ngen; i++) if (batched[b][i] != batched[0][i]) { d0 = i; break; }
+            printf(" | vs batched slot 0: %s", d0 < 0 ? "same" : ("differs at " + std::to_string(d0)).c_str());
+          }
+        }
+        printf("\n");
+      }
+      printf("%s: one at a time %.2f ms/step, %.1f tok/s total | %d together %.2f ms/step, %.1f tok/s total (%.2fx)\n",
+             temp == 0.f ? "greedy" : "sample", single_ms / single_steps, total / (single_ms / 1000.0), B, ms / steps,
+             total / (ms / 1000.0), (single_ms / ms));
+    }
+    return 0;
+  }
   const RefFile ref = read_ref(argv[2]);
   if (np > (int)ref.tokens.size()) throw std::runtime_error("prompt longer than the token file");
   std::vector<int> prompt(ref.tokens.begin(), ref.tokens.begin() + np);

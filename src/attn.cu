@@ -92,11 +92,12 @@ constexpr int attn_smem(int mt, bool q8) { return mt * 16 * ROWB + kv_smem(q8); 
 
 // MT = m-tiles of 16 query rows (1: T = 1, 2: T <= 4). Warps: MT x 2 position halves.
 // Q8: the cache is q8_0: per layer, int8 values [nkvh][n_ctx][256] then f16 scales [nkvh][n_ctx][8].
+// Batched (tb.bslot set): blockIdx.z = batch sequence; its caches and rows from its slot, its query rows at b * T.
 template <int MT, bool Q8>
 __global__ void __launch_bounds__(MT * 64) attn_mma_kernel(const float* __restrict__ qn, const void* __restrict__ kc,
                                                            const void* __restrict__ vc, float* __restrict__ part,
                                                            const int* __restrict__ dpos0, int T, int nqh, int n_ctx,
-                                                           int nch, float kq_scale) {
+                                                           int nch, float kq_scale, SeqTab tb) {
   pdl_wait();
   pdl_trigger();
   extern __shared__ __align__(16) uint8_t smem[];
@@ -104,15 +105,21 @@ __global__ void __launch_bounds__(MT * 64) attn_mma_kernel(const float* __restri
   uint8_t* sKV = smem + MT * 16 * ROWB;    // see kv_smem
   constexpr int NT = MT * 64;
 
-  const int ch = blockIdx.x, kh = blockIdx.y, nkvh = gridDim.y;
+  const int ch = blockIdx.x, kh = blockIdx.y, nkvh = gridDim.y, bq = blockIdx.z;
+  if (tb.bslot) {
+    const int sl = tb.bslot[bq];
+    kc = tb.p0[sl]; vc = tb.p1[sl];
+    n_ctx = tb.nctx[sl];
+    qn += (size_t)bq * T * nqh * AD;
+  }
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int mt = warp % MT, pg = warp / MT;
   const int R = GQA * T;
-  const int pos0 = *dpos0;
+  const int pos0 = dpos0[bq];
   const int n_max = pos0 + T;
   int c0, c1;
   chunk_range(n_max, nch, ch, c0, c1);
-  float* out = part + ((size_t)kh * nch + ch) * MAXR * PROW;
+  float* out = part + (((size_t)bq * nkvh + kh) * nch + ch) * MAXR * PROW;
 
   if (c0 >= c1) {  // nothing to do: empty partial
     for (int i = tid; i < R * PROW; i += NT) out[i] = (i % PROW == 0) ? M_INIT : 0.f;
@@ -291,14 +298,16 @@ __global__ void __launch_bounds__(MT * 64) attn_mma_kernel(const float* __restri
   }
 }
 
-// Grid (nqh, T), 256 threads: merge the chunks of row (t, h), divide by the sum, apply the sigmoid gate.
+// Grid (nqh, B * T), 256 threads: merge the chunks of row (t, h), divide by the sum, apply the sigmoid gate.
+// Row t of the pass is token t % T of batch sequence t / T.
 __global__ void attn_combine_kernel(const float* __restrict__ part, const float* __restrict__ qg, float* __restrict__ o,
-                                    int8_t* __restrict__ xq, float* __restrict__ xd, int nqh, int nch) {
+                                    int8_t* __restrict__ xq, float* __restrict__ xd, int nqh, int nch, int T) {
   pdl_wait();
   pdl_trigger();
   const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
-  const int kh = h / GQA, r = t * GQA + h % GQA;
-  const float* p = part + ((size_t)kh * nch * MAXR + r) * PROW;
+  const int bq = t / T, nkvh = nqh / GQA;
+  const int kh = h / GQA, r = (t % T) * GQA + h % GQA;
+  const float* p = part + (((size_t)bq * nkvh + kh) * nch * MAXR + r) * PROW;
   float M = M_INIT;
   for (int c = 0; c < nch; c++) M = fmaxf(M, p[(size_t)c * MAXR * PROW]);
   float L = 0.f, A = 0.f;
@@ -891,30 +900,44 @@ size_t kv_cache_bytes(int nkvh, int n_ctx, bool q8) {
   return q8 ? (size_t)nkvh * n_ctx * (AD + 16) : (size_t)nkvh * n_ctx * AD * 2;
 }
 
-void attn_decode(const float* qn, const float* qg, const void* kcache, const void* vcache, float* o, int8_t* xq, float* xd,
-                 const int* pos0, int T, float kq_scale, int nqh, int nkvh, int n_ctx, bool q8, cudaStream_t s) {
+namespace {
+// One or B sequences (tb.bslot set: caches and rows per slot).
+void attn_decode_any(const float* qn, const float* qg, const void* kcache, const void* vcache, const SeqTab& tb, int B, float* o,
+                     int8_t* xq, float* xd, const int* pos0, int T, float kq_scale, int nqh, int nkvh, int n_ctx, bool q8,
+                     cudaStream_t s) {
   AttnWs& ws = attn_ws();
   const int nch = attn_chunks(nkvh);
-  if (!ws.part) {
-    CK(cudaMalloc(&ws.part, sizeof(float) * (size_t)nkvh * nch * MAXR * PROW));
+  if (!ws.part) {  // room for kMaxSeqs sequences
+    CK(cudaMalloc(&ws.part, sizeof(float) * (size_t)kMaxSeqs * nkvh * nch * MAXR * PROW));
     ws.nch = nch;
     CK(cudaFuncSetAttribute(attn_mma_kernel<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, attn_smem(1, false)));
     CK(cudaFuncSetAttribute(attn_mma_kernel<2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, attn_smem(2, false)));
     CK(cudaFuncSetAttribute(attn_mma_kernel<1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, attn_smem(1, true)));
     CK(cudaFuncSetAttribute(attn_mma_kernel<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, attn_smem(2, true)));
   }
-  if (T < 1 || T > 4 || nqh != nkvh * GQA) throw std::runtime_error("attn_decode: bad shape");
-  const dim3 grid(nch, nkvh);
+  if (T < 1 || T > 4 || nqh != nkvh * GQA || B < 1 || B > kMaxSeqs) throw std::runtime_error("attn_decode: bad shape");
+  const dim3 grid(nch, nkvh, B);
   auto launch = [&](auto kern, int mt, int threads) {
-    launch_k(kern, grid, threads, attn_smem(mt, q8), s, qn, kcache, vcache, ws.part, pos0, T, nqh, n_ctx, nch, kq_scale);
+    launch_k(kern, grid, threads, attn_smem(mt, q8), s, qn, kcache, vcache, ws.part, pos0, T, nqh, n_ctx, nch, kq_scale, tb);
   };
   if (T == 1) {
     if (q8) launch(attn_mma_kernel<1, true>, 1, 64); else launch(attn_mma_kernel<1, false>, 1, 64);
   } else {
     if (q8) launch(attn_mma_kernel<2, true>, 2, 128); else launch(attn_mma_kernel<2, false>, 2, 128);
   }
-  launch_k(attn_combine_kernel, dim3(nqh, T), AD, 0, s, ws.part, qg, o, xq, xd, nqh, nch);
+  launch_k(attn_combine_kernel, dim3(nqh, B * T), AD, 0, s, ws.part, qg, o, xq, xd, nqh, nch, T);
   CK(cudaGetLastError());
+}
+}  // namespace
+
+void attn_decode(const float* qn, const float* qg, const void* kcache, const void* vcache, float* o, int8_t* xq, float* xd,
+                 const int* pos0, int T, float kq_scale, int nqh, int nkvh, int n_ctx, bool q8, cudaStream_t s) {
+  attn_decode_any(qn, qg, kcache, vcache, SeqTab{}, 1, o, xq, xd, pos0, T, kq_scale, nqh, nkvh, n_ctx, q8, s);
+}
+void attn_decode_b(const float* qn, const float* qg, const SeqTab& tb, int B, float* o, int8_t* xq, float* xd, const int* pos0,
+                   int T, float kq_scale, int nqh, int nkvh, bool q8, cudaStream_t s) {
+  if (!tb.bslot) throw std::runtime_error("attn_decode_b: no batch table");
+  attn_decode_any(qn, qg, nullptr, nullptr, tb, B, o, xq, xd, pos0, T, kq_scale, nqh, nkvh, 0, q8, s);
 }
 
 void attn_prefill(const float* qn, const float* qg, const void* kcache, const void* vcache, float* o, const int* pos0, int M,

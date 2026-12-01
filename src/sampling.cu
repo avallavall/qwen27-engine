@@ -89,12 +89,13 @@ __device__ __forceinline__ float rng_uniform(uint64_t seed, int counter, int row
 // Stage 2: one block for all rows. Merge the NB*k block candidates, exchange the card's top-k with the
 // peer (two cards), merge again, then apply the sampling chain.
 __global__ void topk_merge_kernel(const float* __restrict__ vals, const int* __restrict__ ids, int rows, int k, bool draft,
-                                  SampleParams sp, CandRow* __restrict__ out, CandMailbox mb, bool exchange, int rank,
-                                  const int* __restrict__ dstep, int n_ex, int index) {
+                                  SampleParams sp0, CandRow* __restrict__ out, CandMailbox mb, bool exchange, int rank,
+                                  const int* __restrict__ dstep, int n_ex, int index, const SampleParams* __restrict__ sps,
+                                  const int* __restrict__ bslot, int rows_per_seq, int out_stride) {
   pdl_wait();
   pdl_trigger();
-  __shared__ float top_v[4][kCand];
-  __shared__ int top_i[4][kCand];
+  __shared__ float top_v[kCandRows][kCand];
+  __shared__ int top_i[kCandRows][kCand];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   for (int row = 0; row < rows; row++) {
     float tv = -FLT_MAX;
@@ -111,10 +112,10 @@ __global__ void topk_merge_kernel(const float* __restrict__ vals, const int* __r
   if (exchange) {
     const int token = (*dstep) * n_ex + index + 1;
     const int slot = index & 1;
-    float* mv = mb.vals + (((size_t)slot * 2 + rank) * 4) * kCand;
-    int* mi = mb.ids + (((size_t)slot * 2 + rank) * 4) * kCand;
-    const float* ov = mb.vals + (((size_t)slot * 2 + (1 - rank)) * 4) * kCand;
-    const int* oi = mb.ids + (((size_t)slot * 2 + (1 - rank)) * 4) * kCand;
+    float* mv = mb.vals + (((size_t)slot * 2 + rank) * kCandRows) * kCand;
+    int* mi = mb.ids + (((size_t)slot * 2 + rank) * kCandRows) * kCand;
+    const float* ov = mb.vals + (((size_t)slot * 2 + (1 - rank)) * kCandRows) * kCand;
+    const int* oi = mb.ids + (((size_t)slot * 2 + (1 - rank)) * kCandRows) * kCand;
     for (int i = threadIdx.x; i < rows * k; i += blockDim.x) { mv[(i / k) * kCand + i % k] = top_v[i / k][i % k]; mi[(i / k) * kCand + i % k] = top_i[i / k][i % k]; }
     __threadfence_system();
     __syncthreads();
@@ -149,12 +150,14 @@ __global__ void topk_merge_kernel(const float* __restrict__ vals, const int* __r
   // chain
   if (threadIdx.x < rows) {
     const int row = threadIdx.x;
-    CandRow& o = out[row];
+    CandRow& o = out[(size_t)row * out_stride];
+    const SampleParams sp = sps ? sps[bslot[row / rows_per_seq]] : sp0;
     if (sp.temp <= 0.f) {
       o.n = 1; o.id[0] = top_i[row][0]; o.p[0] = 1.f;
       return;
     }
-    int n = k;
+    // batched: the first stage kept k = kCand; this row's top-k is a prefix of that list (same order, same ties)
+    int n = sps ? max(1, min(k, draft ? sp.draft_top_k : sp.top_k)) : k;
     if (!draft) {
       // top-p on softmax of the raw logits, keep the shortest prefix with cumulative sum >= top_p
       if (sp.top_p < 1.f) {
@@ -200,19 +203,21 @@ __global__ void sample_tokens_kernel(const CandRow* rows, int nrows, int* out, u
 
 void sample_candidates(const float* logits, int rows, int n, int vocab0, int k, bool draft, const SampleParams& sp,
                        CandRow* out, const CandMailbox* mb, int rank, const int* dstep, int n_ex, int index,
-                       cudaStream_t s, const int* idmap) {
+                       cudaStream_t s, const int* idmap, const SampleParams* sps, const int* bslot, int rows_per_seq,
+                       int out_stride) {
   static float* vals_dev[16] = {};
   static int* ids_dev[16] = {};
   int dev; CK(cudaGetDevice(&dev));
   if (!vals_dev[dev]) {
-    CK(cudaMalloc(&vals_dev[dev], sizeof(float) * 4 * NB * kCand));
-    CK(cudaMalloc(&ids_dev[dev], sizeof(int) * 4 * NB * kCand));
+    CK(cudaMalloc(&vals_dev[dev], sizeof(float) * kCandRows * NB * kCand));
+    CK(cudaMalloc(&ids_dev[dev], sizeof(int) * kCandRows * NB * kCand));
   }
-  if (k > kCand || rows > 4) throw std::runtime_error("sample_candidates: k or rows too large");
+  if (k > kCand || rows > kCandRows || (sps && (!bslot || rows_per_seq < 1)))
+    throw std::runtime_error("sample_candidates: k or rows too large");
   launch_k(topk_blocks_kernel, dim3(NB, rows), THREADS, 0, s, logits, n, k, vocab0, vals_dev[dev], ids_dev[dev], idmap);
   CandMailbox m = mb ? *mb : CandMailbox{nullptr, nullptr, nullptr, nullptr};
   launch_k(topk_merge_kernel, 1, THREADS, 0, s, vals_dev[dev], ids_dev[dev], rows, k, draft, sp, out, m, mb != nullptr, rank, dstep,
-                                          n_ex, index);
+           n_ex, index, sps, bslot, rows_per_seq, out_stride);
   CK(cudaGetLastError());
 }
 

@@ -728,17 +728,26 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
     }
 
     warp_transpose_reduce<8 * NC>(acc, lane);
-    constexpr int V = 8 * NC;  // 8, 16 or 32
+    // After the reduce, lane l holds index l >> shift (V <= 32), or indices l * PER + j in acc[j] (V = 64).
+    constexpr int V = 8 * NC;  // 8, 16, 32 or 64
+    constexpr int PER = V > 32 ? V / 32 : 1;
     constexpr int shift = V == 8 ? 2 : V == 16 ? 1 : 0;
-    const int idx = lane >> shift;
     const bool writer = (lane & ((1 << shift) - 1)) == 0;
-    const int r = idx / NC, c = idx % NC;
-    const int row = tile * 8 + r;
     if (m.ks == 1) {
-      if (writer) y[(size_t)c * m.N + row] = acc[0];
+#pragma unroll
+      for (int j = 0; j < PER; j++) {
+        const int idx = PER > 1 ? lane * PER + j : lane >> shift;
+        const int r = idx / NC, c = idx % NC;
+        if (writer) y[(size_t)c * m.N + tile * 8 + r] = acc[j];
+      }
       continue;
     }
-    if (writer) m.partial[((size_t)seg * m.N + row) * NC + c] = acc[0];
+#pragma unroll
+    for (int j = 0; j < PER; j++) {
+      const int idx = PER > 1 ? lane * PER + j : lane >> shift;
+      const int r = idx / NC, c = idx % NC;
+      if (writer) m.partial[((size_t)seg * m.N + tile * 8 + r) * NC + c] = acc[j];
+    }
     __threadfence();
     unsigned prev = 0;
     if (lane == 0) prev = atomicAdd(&m.counters[tile], 1u);
@@ -746,9 +755,15 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
     if (prev == (unsigned)m.ks - 1) {
       __threadfence();
       if (writer) {
-        float s = 0.f;
-        for (int k = 0; k < m.ks; k++) s += __ldcg(&m.partial[((size_t)k * m.N + row) * NC + c]);
-        y[(size_t)c * m.N + row] = s;
+#pragma unroll
+        for (int j = 0; j < PER; j++) {
+          const int idx = PER > 1 ? lane * PER + j : lane >> shift;
+          const int r = idx / NC, c = idx % NC;
+          const int row = tile * 8 + r;
+          float s = 0.f;
+          for (int k = 0; k < m.ks; k++) s += __ldcg(&m.partial[((size_t)k * m.N + row) * NC + c]);
+          y[(size_t)c * m.N + row] = s;
+        }
       }
       if (lane == 0) m.counters[tile] = 0;
     }
@@ -807,13 +822,21 @@ void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStre
   launch_k(gemv_kernel<T, NC>, blocks, NWARPS * 32, 0, s, a, xq, xd, y, device_tables());
 }
 
+// Columns 1, 2, 4 and 8 have their own kernels; 3 runs as 4 and 5..7 as 8 (the extra columns read the caller's
+// buffers past the last column and write outputs nobody reads; the buffers hold kMaxRows columns); more than 8 run
+// as groups of 8.
 template <GType T>
 void launch_nc(const QMat& m, const int8_t* xq, const float* xd, float* y, int nc, cudaStream_t s) {
+  while (nc > 8) {
+    launch<T, 8>(m, xq, xd, y, s);
+    xq += (size_t)8 * m.K; xd += (size_t)8 * (m.K / 32); y += (size_t)8 * m.N; nc -= 8;
+  }
   switch (nc) {
     case 1: launch<T, 1>(m, xq, xd, y, s); break;
     case 2: launch<T, 2>(m, xq, xd, y, s); break;
-    case 4: launch<T, 4>(m, xq, xd, y, s); break;
-    default: throw std::runtime_error("qgemv: ncols must be 1, 2 or 4");
+    case 3: case 4: launch<T, 4>(m, xq, xd, y, s); break;
+    case 5: case 6: case 7: case 8: launch<T, 8>(m, xq, xd, y, s); break;
+    default: throw std::runtime_error("qgemv: ncols must be 1..16");
   }
 }
 
