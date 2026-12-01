@@ -515,6 +515,14 @@ ojson normalize_messages(const ojson& messages) {
 // computed by tools/gen_template_fixtures.py.
 const char* chat_template_sha256() { return "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"; }
 
+// The template of the current Qwen/Qwen3.8-27B repository (chat_template.jinja, 9,004 bytes; checked 2026-12-01) differs
+// from the one above only by {% generation %} ... {% endgeneration %} around each assistant turn (the markers of the
+// assistant-token mask for training). Those tags print nothing, so both render the same text and the C++ template
+// above is exact for GGUFs converted from that repository too.
+bool chat_template_known(const std::string& sha) {
+  return sha == chat_template_sha256() || sha == "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375";
+}
+
 // ---- SHA-256 (FIPS 180-4)
 
 std::string sha256_hex(const std::string& data) {

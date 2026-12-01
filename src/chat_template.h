@@ -40,6 +40,9 @@ ojson normalize_messages(const ojson& messages);
 // SHA-256 (hex) of the template text this renderer implements; the server compares it with the GGUF's
 // tokenizer.chat_template and refuses to start on a mismatch.
 const char* chat_template_sha256();
+// True for a GGUF template this C++ template renders exactly (the hash above, or the same template with the
+// training-only {% generation %} markers).
+bool chat_template_known(const std::string& sha);
 
 // SHA-256 of a byte string, as 64 lowercase hex digits.
 std::string sha256_hex(const std::string& data);
