@@ -1624,6 +1624,33 @@ size_t Decoder::fixed_bytes(const Model& m, int card) {
   return states + ((size_t)96 << 20);  // + activations, logits, workspaces, graphs
 }
 
+std::vector<int> Decoder::fit_slots(const Model& m, const std::vector<size_t>& reserve, bool kv_q8, int n_slots, int sub_ctx) {
+  if (n_slots < 1 || n_slots > kMaxSeq) throw std::runtime_error("fit_slots: 1 to " + std::to_string(kMaxSeq) + " slots");
+  // rows of KV cache that fit on every card after the fixed part and the GDN states of every slot
+  long long rows = 1LL << 40;
+  for (int r = 0; r < m.n_cards(); r++) {
+    const size_t per_tok = kv_bytes_per_token_card(m, r, kv_q8), fixed = fixed_bytes(m, r);
+    const size_t states = fixed - ((size_t)96 << 20);  // per slot (fixed_bytes = states of one slot + 96 MB)
+    CK(cudaSetDevice(m.shards[r].dev));
+    size_t free_b, total_b;
+    CK(cudaMemGetInfo(&free_b, &total_b));
+    const long long avail = (long long)free_b - (long long)fixed - (long long)(n_slots - 1) * (long long)states -
+                            (long long)(r < (int)reserve.size() ? reserve[r] : 0);
+    if (per_tok > 0) rows = std::min(rows, avail / (long long)per_tok);
+  }
+  rows = std::max(0LL, rows);
+  const long long ctx_train = m.hp().ctx_train;
+  std::vector<int> ctx(n_slots);
+  long long sub = std::min<long long>(sub_ctx, ctx_train);
+  if (n_slots > 1 && rows - (n_slots - 1) * sub < sub) sub = rows / n_slots;  // short memory: equal shares
+  sub = sub / 256 * 256;
+  for (int s = 1; s < n_slots; s++) ctx[s] = (int)sub;
+  ctx[0] = (int)(std::min(ctx_train, rows - (n_slots - 1) * sub) / 256 * 256);
+  for (int c : ctx)
+    if (c < 4096) throw std::runtime_error("not enough memory for " + std::to_string(n_slots) + " slots");
+  return ctx;
+}
+
 int Decoder::fit_ctx(const Model& m, const std::vector<size_t>& reserve, bool kv_q8) {
   long long best = m.hp().ctx_train;
   for (int r = 0; r < m.n_cards(); r++) {

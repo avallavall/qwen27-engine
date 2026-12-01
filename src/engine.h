@@ -1,12 +1,17 @@
-// Generation worker of the server: one compute slot, a FIFO queue of jobs, and the prompt cache.
+// Generation worker of the server: up to Decoder::kMaxSeq compute slots, a FIFO queue of jobs, and the prompt cache.
 //
-// Prompt cache. The live sequence is the token list whose KV rows and recurrent state are on the cards. A new
-// prompt reuses its longest common prefix with the live sequence. The recurrent state (GDN, MTP hidden) cannot be
-// cut back, so a shorter reuse needs a checkpoint: a host copy of that state at a position (Decoder::state_save).
-// Checkpoints are taken while reading a prompt, at the start of the second turn (end of the system turn), at the
-// start of the last message, at the start of the generation prompt, and every ckpt_every tokens. When a request
-// shares less than half of the live sequence, the live sequence (KV rows + state + checkpoints) is first copied to
-// host RAM; a later request can load it back. All host copies share one RAM budget (cache_ram_mb).
+// Slots. The decoder keeps one sequence per slot (KV caches and recurrent state on the cards). A queued job goes to a
+// free slot with room for its prompt; the jobs of all generating slots advance together, one batched speculative step
+// (Decoder::spec_step_batch) for all of them, so the weights are read once per step for every request. A job's prompt is
+// read in chunks between those steps (shorter chunks while other slots are generating, so they keep going).
+//
+// Prompt cache. A slot's live sequence is the token list whose KV rows and recurrent state are in that slot. A new
+// prompt goes to the free slot whose live sequence shares the longest usable prefix with it. The recurrent state (GDN,
+// MTP hidden) cannot be cut back, so a shorter reuse needs a checkpoint: a host copy of that state at a position
+// (Decoder::state_save). Checkpoints are taken while reading a prompt, at the start of the second turn (end of the system
+// turn), at the start of the last message, at the start of the generation prompt, and every ckpt_every tokens. When a
+// request shares less than half of a slot's live sequence, that sequence (KV rows + state + checkpoints) is first copied
+// to host RAM; a later request can load it back into any slot. All host copies share one RAM budget (cache_ram_mb).
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -91,8 +96,11 @@ struct EngineOptions {
   // Prompt lookup drafts: a step uses them instead of the MTP drafts when the end of the sequence matches an earlier
   // place for at least this many tokens (NgramLookup match length). 0 = off (default): on 24 recorded agent prompts
   // (q27_gen ... replay, 2026-10-16) no setting was faster, because the MTP drafts already copy repeated text well
-  // (docs/PERFORMANCE.md).
+  // (docs/PERFORMANCE.md). Used only while a single slot is generating.
   int lookup_min = 0;
+  // Prompt tokens read per prefill call while other slots are generating (they wait during the call). 0 = the
+  // decoder's own chunk (Decoder::prefill_chunk).
+  int busy_chunk = 1024;
 };
 
 class Engine {
@@ -101,10 +109,12 @@ class Engine {
   Engine(const Model& m, Decoder& dec, const Tokenizer& tok, EngineOptions opt, VisionEncoder* venc = nullptr);
   ~Engine();
   void submit(std::shared_ptr<Job> j);
-  int queued();
-  int capacity() const;  // largest prompt + generated length
+  int queued();          // jobs waiting plus jobs in a slot
+  int capacity() const;  // largest prompt + generated length (the largest slot)
+  int max_ctx() const;   // context of the largest slot
 
  private:
+  using clk = std::chrono::steady_clock;
   struct HostState {
     std::vector<uint8_t*> card;
     ~HostState();
@@ -119,17 +129,45 @@ class Engine {
     std::vector<std::vector<uint8_t>> kv;    // swapped sequences: KV rows [0, toks.size()) per card
     uint64_t used = 0;
   };
+  // A decoder slot and the job it serves.
+  struct Slot {
+    int id = 0;
+    int n_ctx = 0;
+    Seq live;                                // the sequence in the slot's caches
+    NgramLookup look;                        // index of live.toks (+ the pending token while generating)
+    std::shared_ptr<Job> job;                // null: free
+    enum Phase { kFree, kPrefill, kDecode } phase = kFree;
+    // prompt reading
+    int reuse = 0, pos = 0;
+    std::vector<int> cps;                    // checkpoint positions of the prompt
+    size_t ci = 0;
+    // generation
+    std::unique_ptr<StreamParser> parser;
+    int n_gen = 0, draft_n = 0, draft_acc = 0, look_n = 0, look_acc = 0, pending = 0, max_gen = 0;
+    std::string finish, raw;
+    std::vector<int> gen_ids;
+    clk::time_point t0, t1;
+  };
 
   void worker();
-  void run(Job& j);
-  int prepare(const std::vector<int>& P);    // cache match; returns the reused prefix length
-  void prefill_with_ckpts(Job& j, const GenRequest& R, int from);
+  void admit();                              // queued jobs into free slots
+  int pick_slot(const std::vector<int>& P);  // -1: no free slot has room
+  void begin_job(Slot& s);                   // cache match, checkpoint plan
+  bool prefill_some(Slot& s, int max_tokens);  // one prefill call; true when the prompt is read
+  void start_gen(Slot& s);                   // first token after the prompt
+  bool consume(Slot& s, int t);              // one emitted token; true when generation stops at it
+  void decode_step();                        // one batched step over the generating slots
+  void finish_job(Slot& s);
+  void fail_job(Slot& s, const std::string& why);
+  int reuse_len(const Seq& q, const std::vector<int>& P) const;  // usable prefix of P in q (checkpoints)
+  int prepare(Slot& s, const std::vector<int>& P);  // cache match on the slot; returns the reused prefix length
   void load_image(const ImageSpan& im);  // encode it (unless it is the one in the decoder) and hand it to the decoder
-  void add_ckpt(int pos);
-  void swap_out_live(size_t held = 0);
+  void add_ckpt(Slot& s, int pos);
+  void swap_out_live(Slot& s, size_t held = 0);
   std::shared_ptr<HostState> new_state();
   size_t ram_used() const;
   void make_room(size_t bytes);
+  void sync_lookup(Slot& s);
   void log(const char* fmt, ...);
 
   const Model& m_;
@@ -144,9 +182,7 @@ class Engine {
   cudaStream_t vstream_ = nullptr;
   bool img_loaded_ = false;
   uint64_t img_hash_ = 0;
-  Seq live_;
-  NgramLookup look_;  // index of live_.toks (+ the pending token while generating); synced at each request
-  void sync_lookup();
+  std::vector<Slot> slots_;
   std::list<Seq> swapped_;
   std::vector<HostState*> free_;  // released host states, reused by new_state
   uint64_t clock_ = 0;
@@ -155,7 +191,7 @@ class Engine {
   std::condition_variable qcv_;
   std::deque<std::shared_ptr<Job>> queue_;
   bool stop_ = false;
-  bool busy_ = false;
+  int active_ = 0;  // jobs in slots (read by queued())
   std::thread th_;
 };
 

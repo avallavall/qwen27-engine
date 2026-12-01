@@ -288,8 +288,11 @@ struct MatArgs {
   int N, K, nb, ntiles;
   int ks;       // segments per row
   int seg_nb;   // blocks per segment (multiple of 4)
-  float* partial;       // [ks][N][NC] when ks > 1
-  unsigned* counters;   // [ntiles], zero between calls
+  float* partial;       // [G][ks][N][NC] when ks > 1
+  unsigned* counters;   // [G][ntiles], zero between calls
+  // Column groups: G groups of NC columns (inputs xq/xd and outputs y one group after the other). Neighbouring warps
+  // take the same weights for different groups, so the second read of a chunk comes from L2, not from DRAM.
+  int G;
 };
 
 // Sum a[V] across the warp. Afterwards lane l holds the total of index (l >> (5 - log2 V)).
@@ -680,14 +683,15 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
   const int warp = threadIdx.x >> 5;
   const int sub = lane & 7;
   const int lb = lane >> 3;
-  const int units = m.ntiles * m.ks;
+  const int units = m.ntiles * m.ks * m.G;
 
   // Weights do not depend on the previous kernel: bring the first chunks of this warp's first unit into L2
   // while the previous kernel finishes, then wait for the activations.
   {
     const int unit = blockIdx.x * NWARPS + warp;
-    if (unit < units) {
-      const int tile = unit / m.ks, seg = unit - (unit / m.ks) * m.ks;
+    if (unit < units && unit % m.G == 0) {
+      const int tu = unit / m.G;
+      const int tile = tu / m.ks, seg = tu - (tu / m.ks) * m.ks;
       const int b_end = min(nb, seg * m.seg_nb + m.seg_nb);
 #pragma unroll
       for (int i = 0; i < 2; i++) {
@@ -700,10 +704,17 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
   pdl_trigger();
 
   for (int unit = blockIdx.x * NWARPS + warp; unit < units; unit += gridDim.x * NWARPS) {
-    const int tile = unit / m.ks;
-    const int seg = unit - tile * m.ks;
+    // unit = (tile, segment) x column group; neighbouring units share the tile and segment (same weights)
+    const int g = unit % m.G, tu = unit / m.G;
+    const int tile = tu / m.ks;
+    const int seg = tu - tile * m.ks;
     const int b_beg = seg * m.seg_nb;
     const int b_end = min(nb, b_beg + m.seg_nb);
+    const int8_t* __restrict__ xq_g = xq + (size_t)g * NC * K;
+    const float* __restrict__ xd_g = xd + (size_t)g * NC * (K / 32);
+    float* __restrict__ y_g = y + (size_t)g * NC * m.N;
+    float* partial_g = m.partial ? m.partial + (size_t)g * m.ks * m.N * NC : nullptr;
+    unsigned* counters_g = m.counters ? m.counters + (size_t)g * m.ntiles : nullptr;
 
     float acc[8 * NC];
 #pragma unroll
@@ -718,11 +729,11 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
       int u[NC][8]; float dy[NC];
 #pragma unroll
       for (int c = 0; c < NC; c++) {
-        const int4* xp = (const int4*)(xq + (size_t)c * K + b * 256 + sub * 32);
+        const int4* xp = (const int4*)(xq_g + (size_t)c * K + b * 256 + sub * 32);
         const int4 a0 = __ldg(xp), a1 = __ldg(xp + 1);
         u[c][0] = a0.x; u[c][1] = a0.y; u[c][2] = a0.z; u[c][3] = a0.w;
         u[c][4] = a1.x; u[c][5] = a1.y; u[c][6] = a1.z; u[c][7] = a1.w;
-        dy[c] = __ldg(xd + (size_t)c * (K / 32) + b * 8 + sub);
+        dy[c] = __ldg(xd_g + (size_t)c * (K / 32) + b * 8 + sub);
       }
       dot_chunk<T, NC>(w, u, dy, lut, kv, acc);
     }
@@ -738,7 +749,7 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
       for (int j = 0; j < PER; j++) {
         const int idx = PER > 1 ? lane * PER + j : lane >> shift;
         const int r = idx / NC, c = idx % NC;
-        if (writer) y[(size_t)c * m.N + tile * 8 + r] = acc[j];
+        if (writer) y_g[(size_t)c * m.N + tile * 8 + r] = acc[j];
       }
       continue;
     }
@@ -746,11 +757,11 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
     for (int j = 0; j < PER; j++) {
       const int idx = PER > 1 ? lane * PER + j : lane >> shift;
       const int r = idx / NC, c = idx % NC;
-      if (writer) m.partial[((size_t)seg * m.N + tile * 8 + r) * NC + c] = acc[j];
+      if (writer) partial_g[((size_t)seg * m.N + tile * 8 + r) * NC + c] = acc[j];
     }
     __threadfence();
     unsigned prev = 0;
-    if (lane == 0) prev = atomicAdd(&m.counters[tile], 1u);
+    if (lane == 0) prev = atomicAdd(&counters_g[tile], 1u);
     prev = __shfl_sync(0xffffffffu, prev, 0);
     if (prev == (unsigned)m.ks - 1) {
       __threadfence();
@@ -761,11 +772,11 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
           const int r = idx / NC, c = idx % NC;
           const int row = tile * 8 + r;
           float s = 0.f;
-          for (int k = 0; k < m.ks; k++) s += __ldcg(&m.partial[((size_t)k * m.N + row) * NC + c]);
-          y[(size_t)c * m.N + row] = s;
+          for (int k = 0; k < m.ks; k++) s += __ldcg(&partial_g[((size_t)k * m.N + row) * NC + c]);
+          y_g[(size_t)c * m.N + row] = s;
         }
       }
-      if (lane == 0) m.counters[tile] = 0;
+      if (lane == 0) counters_g[tile] = 0;
     }
   }
 }
@@ -793,8 +804,9 @@ void choose_split(int ntiles, int nb, int want, int& ks, int& seg_nb) {
   seg_nb = ipu * 4;
 }
 
+// G column groups of NC columns in one launch (see MatArgs::G).
 template <GType T, int NC>
-void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStream_t s) {
+void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStream_t s, int G = 1) {
   static int nsm_dev[16] = {}, occ_dev[16] = {};
   int dev; CK(cudaGetDevice(&dev));
   if (!nsm_dev[dev]) {
@@ -802,31 +814,34 @@ void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStre
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_dev[dev], gemv_kernel<T, NC>, NWARPS * 32, 0));
   }
   const int resident = nsm_dev[dev] * occ_dev[dev];  // CTAs that fit at once
-  MatArgs a{m.f[0], m.f[1], m.f[2], m.f[3], m.d, m.N, m.K, m.nb, m.ntiles, 1, 0, nullptr, nullptr};
-  choose_split(m.ntiles, m.nb, 2 * resident * NWARPS, a.ks, a.seg_nb);
+  MatArgs a{m.f[0], m.f[1], m.f[2], m.f[3], m.d, m.N, m.K, m.nb, m.ntiles, 1, 0, nullptr, nullptr, G};
+  choose_split(m.ntiles * G, m.nb, 2 * resident * NWARPS, a.ks, a.seg_nb);
   if (a.ks > 1) {
     Workspace& ws = workspace(s);
-    const size_t need = (size_t)a.ks * m.N * NC;
+    const size_t need = (size_t)G * a.ks * m.N * NC;
     if (need > ws.partial_n) { if (ws.partial) cudaFree(ws.partial); CK(cudaMalloc(&ws.partial, need * 4)); ws.partial_n = need; }
-    if ((size_t)m.ntiles > ws.counters_n) {
+    const size_t nctr = (size_t)G * m.ntiles;
+    if (nctr > ws.counters_n) {
       if (ws.counters) cudaFree(ws.counters);
-      CK(cudaMalloc(&ws.counters, m.ntiles * sizeof(unsigned)));
-      CK(cudaMemset(ws.counters, 0, m.ntiles * sizeof(unsigned)));
-      ws.counters_n = m.ntiles;
+      CK(cudaMalloc(&ws.counters, nctr * sizeof(unsigned)));
+      CK(cudaMemset(ws.counters, 0, nctr * sizeof(unsigned)));
+      ws.counters_n = nctr;
     }
     a.partial = ws.partial; a.counters = ws.counters;
   }
-  const int units = m.ntiles * a.ks;
+  const int units = m.ntiles * a.ks * G;
   int blocks = (units + NWARPS - 1) / NWARPS;
   if (blocks > resident) blocks = resident;
   launch_k(gemv_kernel<T, NC>, blocks, NWARPS * 32, 0, s, a, xq, xd, y, device_tables());
 }
 
 // Columns 1, 2, 4 and 8 have their own kernels; 3 runs as 4 and 5..7 as 8 (the extra columns read the caller's
-// buffers past the last column and write outputs nobody reads; the buffers hold kMaxRows columns); more than 8 run
-// as groups of 8.
+// buffers past the last column and write outputs nobody reads; the buffers hold kMaxRows columns); 9..16 run as two
+// groups of 8 in one launch (the second group's weight reads mostly hit L2). Q27_GEMV_GROUPS=0: two launches instead.
 template <GType T>
 void launch_nc(const QMat& m, const int8_t* xq, const float* xd, float* y, int nc, cudaStream_t s) {
+  static const bool groups = [] { const char* e = getenv("Q27_GEMV_GROUPS"); return !(e && e[0] == '0'); }();
+  if (nc > 8 && nc <= 16 && groups) { launch<T, 8>(m, xq, xd, y, s, 2); return; }
   while (nc > 8) {
     launch<T, 8>(m, xq, xd, y, s);
     xq += (size_t)8 * m.K; xd += (size_t)8 * (m.K / 32); y += (size_t)8 * m.N; nc -= 8;

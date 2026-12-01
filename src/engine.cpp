@@ -72,9 +72,16 @@ size_t Engine::ram_used() const {
 }
 
 // Free host memory until `bytes` more fit in the budget: the least recently used swapped sequence first, then the
-// oldest live checkpoints (the first one, at the end of the system turn, is kept as long as possible).
+// checkpoints of the slots, free slots and the least recently used first (each slot's first checkpoint, at the end of
+// the system turn, is kept as long as possible).
 void Engine::make_room(size_t bytes) {
   const size_t limit = opt_.cache_ram_mb << 20;
+  std::vector<Slot*> order;
+  for (Slot& s : slots_) order.push_back(&s);
+  std::sort(order.begin(), order.end(), [](const Slot* a, const Slot* b) {
+    if ((a->phase == Slot::kFree) != (b->phase == Slot::kFree)) return a->phase == Slot::kFree;
+    return a->live.used < b->live.used;
+  });
   for (int guard = 0; guard < 1000 && ram_used() + bytes > limit; guard++) {
     if (!free_.empty()) {
       delete free_.back();
@@ -89,9 +96,13 @@ void Engine::make_room(size_t bytes) {
       swapped_.erase(lru);
       continue;
     }
-    if (live_.ckpts.size() > 2) { live_.ckpts.erase(live_.ckpts.begin() + 1); continue; }
-    if (!live_.ckpts.empty()) { live_.ckpts.erase(live_.ckpts.begin()); continue; }
-    break;
+    bool dropped = false;
+    for (Slot* s : order)
+      if (s->live.ckpts.size() > 2) { s->live.ckpts.erase(s->live.ckpts.begin() + 1); dropped = true; break; }
+    if (dropped) continue;
+    for (Slot* s : order)
+      if (!s->live.ckpts.empty()) { s->live.ckpts.erase(s->live.ckpts.begin()); dropped = true; break; }
+    if (!dropped) break;
   }
 }
 
@@ -102,6 +113,11 @@ Engine::Engine(const Model& m, Decoder& dec, const Tokenizer& tok, EngineOptions
   ncards_ = dec_.n_cards();
   kv_tok_bytes_ = Decoder::kv_bytes_per_token(m_, dec_.kv_q8());
   im_start_ = tok_.find("<|im_start|>");
+  slots_.resize(dec_.n_slots());
+  for (int i = 0; i < dec_.n_slots(); i++) {
+    slots_[i].id = i;
+    slots_[i].n_ctx = dec_.n_ctx(i);
+  }
   if (venc_) {
     cudaSetDevice(venc_->device());
     if (cudaStreamCreateWithFlags(&vstream_, cudaStreamNonBlocking) != cudaSuccess)
@@ -134,7 +150,13 @@ Engine::~Engine() {
   if (th_.joinable()) th_.join();
 }
 
-int Engine::capacity() const { return dec_.n_ctx() - 2 * Decoder::kMaxT - 1; }
+int Engine::max_ctx() const {
+  int c = 0;
+  for (const Slot& s : slots_) c = std::max(c, s.n_ctx);
+  return c;
+}
+
+int Engine::capacity() const { return max_ctx() - 2 * Decoder::kMaxT - 1; }
 
 void Engine::submit(std::shared_ptr<Job> j) {
   {
@@ -146,7 +168,7 @@ void Engine::submit(std::shared_ptr<Job> j) {
 
 int Engine::queued() {
   std::lock_guard<std::mutex> l(qmu_);
-  return (int)queue_.size() + (busy_ ? 1 : 0);
+  return (int)queue_.size() + active_;
 }
 
 void Engine::log(const char* fmt, ...) {
@@ -162,46 +184,394 @@ void Engine::log(const char* fmt, ...) {
   fflush(stderr);
 }
 
+// ---------------------------------------------------------------- scheduling
 void Engine::worker() {
   for (;;) {
-    std::shared_ptr<Job> j;
     {
       std::unique_lock<std::mutex> l(qmu_);
-      qcv_.wait(l, [&] { return stop_ || !queue_.empty(); });
+      if (active_ == 0) qcv_.wait(l, [&] { return stop_ || !queue_.empty(); });
       if (stop_) break;
-      j = queue_.front();
-      queue_.pop_front();
-      busy_ = true;
     }
-    run(*j);
-    {
-      std::lock_guard<std::mutex> l(qmu_);
-      busy_ = false;
+    admit();
+    // drop the jobs cancelled before they produced anything
+    for (Slot& s : slots_)
+      if (s.phase == Slot::kPrefill && s.job->cancel) {
+        log("%s cancelled while reading the prompt (%d of %zu tokens read)", s.job->req.tag.c_str(), s.pos,
+            s.job->req.prompt.size());
+        s.job.reset();
+        s.phase = Slot::kFree;
+        s.live.used = ++clock_;
+        std::lock_guard<std::mutex> l(qmu_);
+        active_--;
+      }
+    bool decoding = false;
+    Slot* pf = nullptr;  // the prompt to advance: the one that started first
+    for (Slot& s : slots_) {
+      if (s.phase == Slot::kDecode) decoding = true;
+      if (s.phase == Slot::kPrefill && (!pf || s.t0 < pf->t0)) pf = &s;
     }
+    if (pf) {
+      Slot& s = *pf;
+      try {
+        if (prefill_some(s, decoding && opt_.busy_chunk > 0 ? opt_.busy_chunk : dec_.prefill_chunk())) start_gen(s);
+      } catch (const std::exception& ex) {
+        fail_job(s, ex.what());
+      }
+    }
+    decode_step();
   }
-  live_ = Seq{};
+  for (Slot& s : slots_) s.live = Seq{};
   swapped_.clear();
   for (HostState* h : free_) delete h;
   free_.clear();
 }
 
-void Engine::add_ckpt(int pos) {
-  if (pos != dec_.position()) return;
-  for (const Ckpt& c : live_.ckpts)
-    if (c.pos == pos) return;
-  if ((int)live_.ckpts.size() >= opt_.max_ckpts && !live_.ckpts.empty())
-    live_.ckpts.erase(live_.ckpts.begin() + (live_.ckpts.size() > 1 ? 1 : 0));
-  auto st = new_state();
-  dec_.state_save(st->card);
-  live_.ckpts.push_back({pos, st});
-  std::sort(live_.ckpts.begin(), live_.ckpts.end(), [](const Ckpt& a, const Ckpt& b) { return a.pos < b.pos; });
+// Usable prefix of P in a cached sequence: the whole sequence if P extends it, else the last checkpoint inside the common
+// prefix. The last prompt token is always read again (its logits start the generation).
+int Engine::reuse_len(const Seq& q, const std::vector<int>& P) const {
+  const int limit = (int)P.size() - 1;
+  int k = 0;
+  const int m = std::min((int)q.toks.size(), limit);
+  while (k < m && q.toks[k] == P[k]) k++;
+  if (k == (int)q.toks.size()) return k;
+  int best = 0;
+  for (const Ckpt& c : q.ckpts)
+    if (c.pos <= k) best = std::max(best, c.pos);
+  return best;
 }
 
-// Copy the live sequence to host RAM: KV rows, the state at its end, its checkpoints (shared). `held`: host bytes the
-// caller holds outside swapped_ (a sequence taken out to be loaded), counted against the budget.
+// The free slot for prompt P: enough room for it; the longest reusable prefix; without one, the slot whose sequence is
+// cheapest to lose (shortest), then the smallest slot (big slots stay free for long prompts), then the least recently
+// used.
+int Engine::pick_slot(const std::vector<int>& P) {
+  const int need = (int)P.size() + 2 * Decoder::kMaxT + 1;
+  int best = -1, best_reuse = -1;
+  for (const Slot& s : slots_) {
+    if (s.phase != Slot::kFree || s.n_ctx < need) continue;
+    const int r = reuse_len(s.live, P);
+    if (best < 0) { best = s.id; best_reuse = r; continue; }
+    const Slot& b = slots_[best];
+    bool better;
+    if (r != best_reuse) better = r > best_reuse;
+    else if (r > 0) better = s.live.used > b.live.used;
+    else if (s.live.toks.size() != b.live.toks.size()) better = s.live.toks.size() < b.live.toks.size();
+    else if (s.n_ctx != b.n_ctx) better = s.n_ctx < b.n_ctx;
+    else better = s.live.used < b.live.used;
+    if (better) { best = s.id; best_reuse = r; }
+  }
+  return best;
+}
+
+// Queued jobs into free slots, in arrival order; a job that fits no free slot now (a long prompt while the large slot
+// is busy) waits and the ones behind it may go first.
+void Engine::admit() {
+  for (;;) {
+    std::shared_ptr<Job> j;
+    int slot = -1;
+    {
+      std::lock_guard<std::mutex> l(qmu_);
+      for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+        if ((*it)->cancel) { j = *it; queue_.erase(it); break; }
+        const int s = pick_slot((*it)->req.prompt);
+        if (s >= 0) { j = *it; slot = s; queue_.erase(it); active_++; break; }
+      }
+    }
+    if (!j) return;
+    if (slot < 0) continue;  // cancelled while queued: nothing to answer
+    Slot& s = slots_[slot];
+    s.job = j;
+    try {
+      begin_job(s);
+    } catch (const std::exception& ex) {
+      fail_job(s, ex.what());
+    }
+  }
+}
+
+void Engine::begin_job(Slot& s) {
+  GenRequest& R = s.job->req;
+  const int n = (int)R.prompt.size();
+  s.t0 = clk::now();
+  s.phase = Slot::kPrefill;
+  if (n < 1) throw std::runtime_error("empty prompt");
+  if (n + 2 * Decoder::kMaxT + 1 > s.n_ctx) throw std::runtime_error("prompt longer than the context");
+  dec_.select(s.id);
+  s.reuse = prepare(s, R.prompt);
+  s.pos = s.reuse;
+  // checkpoint positions of the prompt
+  const std::vector<int>& P = R.prompt;
+  std::vector<int> bnd;  // positions of <|im_start|> (message starts)
+  for (int i = 0; i < n; i++)
+    if (P[i] == im_start_) bnd.push_back(i);
+  std::vector<int>& cps = s.cps;
+  cps.clear();
+  if (bnd.size() >= 2) {
+    cps.push_back(bnd[1]);               // end of the first turn (the system turn when there is one)
+    cps.push_back(bnd[bnd.size() - 2]);  // start of the last message
+  }
+  if (!bnd.empty()) cps.push_back(bnd.back());  // start of the generation prompt
+  // Near the end of a long last message: a request that changes only the end of that message (a regenerate, a new
+  // question about the same long document) restarts here instead of at the last 16k checkpoint (llama.cpp keeps a
+  // checkpoint shortly before the end of each prompt for the same reason).
+  if (bnd.size() >= 2) {
+    const int near_end = (bnd.back() - 512) / 256 * 256;
+    if (near_end > bnd[bnd.size() - 2] + 1024) cps.push_back(near_end);
+  }
+  for (const ImageSpan& im : R.images) cps.push_back(im.start + im.plan.n_tokens + 1);  // after <|vision_end|>: a new
+                                                                                       // question on the same image
+  for (int p = opt_.ckpt_every; p < n; p += opt_.ckpt_every) cps.push_back(p);
+  std::sort(cps.begin(), cps.end());
+  cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
+  s.ci = 0;
+  // Text rows use position = cache row - delta; with images every row gets explicit positions (R.rope).
+  if (R.images.empty() && dec_.rope_delta() != 0) dec_.set_rope_delta(0);
+}
+
+// One prefill call of up to max_tokens prompt tokens (stopping at the next checkpoint or image boundary).
+bool Engine::prefill_some(Slot& s, int max_tokens) {
+  GenRequest& R = s.job->req;
+  const std::vector<int>& P = R.prompt;
+  const int n = (int)P.size();
+  dec_.select(s.id);
+  int& pos = s.pos;
+  if (pos < n) {
+    std::vector<int>& cps = s.cps;
+    while (s.ci < cps.size() && cps[s.ci] <= pos) s.ci++;
+    int next = std::min(n, pos + std::max(1, max_tokens));
+    if (s.ci < cps.size() && cps[s.ci] < next) next = cps[s.ci];
+    // a segment holds the rows of at most one image (the decoder has one image buffer), with any text around it
+    const ImageSpan* im = nullptr;
+    for (const ImageSpan& sp : R.images) {
+      const int e = sp.start + sp.plan.n_tokens;
+      if (e <= pos) continue;
+      if (sp.start >= next) break;
+      if (!im) { im = &sp; continue; }
+      next = sp.start;  // a second image: it starts the next segment
+      break;
+    }
+    std::vector<int> ids(P.begin() + pos, P.begin() + next);
+    if (im) {
+      load_image(*im);
+      const int a = std::max(pos, im->start), b = std::min(next, im->start + im->plan.n_tokens);
+      for (int i = a; i < b; i++) ids[i - pos] = -1 - (i - im->start);  // decoder input: row of the image buffer
+    }
+    dec_.prefill(ids.data(), next - pos, R.rope.empty() ? nullptr : R.rope.data() + 3 * (size_t)pos);
+    s.live.toks.insert(s.live.toks.end(), P.begin() + pos, P.begin() + next);
+    pos = next;
+    if (s.ci < cps.size() && cps[s.ci] == pos) add_ckpt(s, pos);
+  }
+  if (pos < n) return false;
+  // decode positions after the prompt: cache row - delta, the last prompt row being a text row
+  if (!R.rope.empty()) dec_.set_rope_delta(n - (R.rope[3 * (size_t)(n - 1)] + 1));
+  return true;
+}
+
+// Right after the last prefill call (its logits are the decoder's row 0): the first token.
+void Engine::start_gen(Slot& s) {
+  GenRequest& R = s.job->req;
+  dec_.select(s.id);
+  s.t1 = clk::now();
+  s.parser = std::make_unique<StreamParser>(tok_, R.thinking, R.tools);
+  s.n_gen = s.draft_n = s.draft_acc = s.look_n = s.look_acc = 0;
+  s.finish = "length";
+  s.raw.clear();
+  s.gen_ids.clear();
+  s.max_gen = R.max_tokens < 0 ? s.n_ctx : R.max_tokens;
+  s.phase = Slot::kDecode;
+  if (s.max_gen <= 0) { finish_job(s); return; }
+  s.pending = dec_.start(R.sp, R.rng_start);
+  const bool stop = consume(s, s.pending);
+  if (opt_.lookup_min > 0) {
+    sync_lookup(s);
+    s.look.push(s.pending);
+  }
+  if (stop) finish_job(s);  // the pending token is not in the caches: the live sequence ends before it
+}
+
+bool Engine::consume(Slot& s, int t) {
+  GenRequest& R = s.job->req;
+  s.n_gen++;
+  if (tok_.is_eog(t)) { s.finish = "stop"; return true; }
+  s.gen_ids.push_back(t);
+  ParseDelta d = s.parser->push(t);
+  if (!d.empty()) s.job->push(GenEvent{GenEvent::kDelta, std::move(d)});
+  if (!R.stop.empty()) {
+    const size_t old = s.raw.size();
+    s.raw += tok_.piece(t);
+    for (const std::string& st : R.stop) {
+      if (st.empty()) continue;
+      const size_t from = old >= st.size() ? old - st.size() + 1 : 0;
+      if (s.raw.find(st, from) != std::string::npos) { s.finish = "stop"; return true; }
+    }
+  }
+  if (s.n_gen >= s.max_gen) { s.finish = "length"; return true; }
+  return false;
+}
+
+// One speculative step for every generating slot: a batched step, or (one slot, prompt lookup on) a single step that
+// may use lookup drafts.
+void Engine::decode_step() {
+  std::vector<Slot*> run;
+  for (Slot& s : slots_) {
+    if (s.phase != Slot::kDecode) continue;
+    if (s.job->cancel) { s.finish = "cancel"; finish_job(s); continue; }
+    if (dec_.position(s.id) + 2 * Decoder::kMaxT + 1 > s.n_ctx) { s.finish = "length"; finish_job(s); continue; }
+    run.push_back(&s);
+  }
+  if (run.empty()) return;
+  int out[Decoder::kMaxSeq][Decoder::kMaxT], cnt[Decoder::kMaxSeq];
+  bool looked = false;
+  try {
+    if (run.size() == 1 && opt_.lookup_min > 0) {
+      Slot& s = *run[0];
+      dec_.select(s.id);
+      int look[Decoder::kDrafts];
+      const LookupHit h = s.look.propose(look, Decoder::kDrafts);
+      looked = h.n > 0 && h.match >= opt_.lookup_min;
+      for (int i = h.n; looked && i < Decoder::kDrafts; i++) look[i] = look[h.n - 1];
+      cnt[0] = dec_.spec_step(out[0], looked ? look : nullptr);
+    } else {
+      int ids[Decoder::kMaxSeq];
+      for (size_t b = 0; b < run.size(); b++) ids[b] = run[b]->id;
+      dec_.spec_step_batch(ids, (int)run.size(), out, cnt);
+    }
+  } catch (const std::exception& ex) {
+    for (Slot* s : run) fail_job(*s, ex.what());
+    return;
+  }
+  for (size_t b = 0; b < run.size(); b++) {
+    Slot& s = *run[b];
+    const int k = cnt[b];
+    s.draft_n += Decoder::kDrafts;
+    s.draft_acc += k - 1;
+    if (looked) { s.look_n++; s.look_acc += k - 1; }
+    int used = k;
+    bool stop = false;
+    for (int i = 0; i < k; i++)
+      if (consume(s, out[b][i])) { used = i + 1; stop = true; break; }
+    if (opt_.lookup_min > 0) s.look.push(out[b], used);
+    try {
+      if (used < k) { dec_.select(s.id); dec_.keep_from_last_step(used); }
+    } catch (const std::exception& ex) {
+      fail_job(s, ex.what());
+      continue;
+    }
+    s.live.toks.push_back(s.pending);
+    for (int i = 0; i + 1 < used; i++) s.live.toks.push_back(out[b][i]);
+    s.pending = out[b][used - 1];
+    if (stop) finish_job(s);
+  }
+}
+
+void Engine::finish_job(Slot& s) {
+  GenRequest& R = s.job->req;
+  const auto t2 = clk::now();
+  const int n = (int)R.prompt.size();
+  if ((int)s.live.toks.size() != dec_.position(s.id)) {
+    fail_job(s, "internal: token list and decoder position differ");
+    return;
+  }
+  ParseDelta last = s.parser ? s.parser->finish() : ParseDelta{};
+  if (!last.empty()) s.job->push(GenEvent{GenEvent::kDelta, std::move(last)});
+  s.live.used = ++clock_;
+  GenEvent e;
+  e.kind = GenEvent::kDone;
+  const bool tools = s.parser && !s.parser->tool_calls().empty();
+  e.finish_reason = s.finish == "stop" && tools ? "tool_calls" : s.finish;
+  if (s.finish == "cancel") e.finish_reason = "stop";
+  if (s.parser) {
+    e.reasoning = s.parser->reasoning();
+    e.content = s.parser->content();
+    e.tool_calls = s.parser->tool_calls();
+  }
+  e.raw = tok_.decode(s.gen_ids);
+  const double pms = ms_between(s.t0, s.t1), gms = ms_between(s.t1, t2);
+  const int pn = n - s.reuse;
+  e.timings = ojson{
+      {"cache_n", s.reuse},
+      {"prompt_n", pn},
+      {"prompt_ms", pms},
+      {"prompt_per_token_ms", pn > 0 ? pms / pn : 0.0},
+      {"prompt_per_second", pms > 0 ? 1e3 * pn / pms : 0.0},
+      {"predicted_n", s.n_gen},
+      {"predicted_ms", gms},
+      {"predicted_per_token_ms", s.n_gen > 0 ? gms / s.n_gen : 0.0},
+      {"predicted_per_second", gms > 0 ? 1e3 * s.n_gen / gms : 0.0},
+  };
+  if (s.draft_n > 0) {
+    e.timings["draft_n"] = s.draft_n;
+    e.timings["draft_n_accepted"] = s.draft_acc;
+    if (opt_.lookup_min > 0) {  // own fields: steps that used prompt lookup drafts, their accepted drafts
+      e.timings["lookup_steps"] = s.look_n;
+      e.timings["lookup_accepted"] = s.look_acc;
+    }
+  }
+  e.usage = ojson{
+      {"completion_tokens", s.n_gen},
+      {"prompt_tokens", n},
+      {"total_tokens", n + s.n_gen},
+      {"prompt_tokens_details", ojson{{"cached_tokens", s.reuse}}},
+  };
+  int others = 0;
+  for (const Slot& o : slots_) others += o.id != s.id && o.phase == Slot::kDecode;
+  log("%s slot %d prompt %d (cached %d) %.0f ms %.0f t/s | gen %d %.0f ms %.1f t/s, drafts %d/%d (lookup steps %d, %d/%d) | "
+      "%s | ctx %d%s", R.tag.c_str(), s.id, n, s.reuse, pms, pms > 0 ? 1e3 * pn / pms : 0.0, s.n_gen, gms,
+      gms > 0 ? 1e3 * s.n_gen / gms : 0.0, s.draft_acc, s.draft_n, s.look_n, s.look_acc, s.look_n * Decoder::kDrafts,
+      s.finish.c_str(), dec_.position(s.id), others ? (" | " + std::to_string(others) + " other(s) generating").c_str() : "");
+  s.job->push(std::move(e));
+  s.job.reset();
+  s.parser.reset();
+  s.phase = Slot::kFree;
+  std::lock_guard<std::mutex> l(qmu_);
+  active_--;
+}
+
+// The slot's decoder state is unknown after an error: its live sequence is dropped and the slot reset.
+void Engine::fail_job(Slot& s, const std::string& why) {
+  if (!s.job) return;
+  log("%s slot %d error: %s", s.job->req.tag.c_str(), s.id, why.c_str());
+  s.live = Seq{};
+  try {
+    dec_.select(s.id);
+    dec_.reset();
+  } catch (const std::exception& ex2) {
+    // a sticky CUDA error (e.g. an illegal address) makes every later call fail: stop the process
+    log("fatal: the GPU state cannot be recovered (%s); exiting", ex2.what());
+    std::_Exit(3);
+  }
+  GenEvent e;
+  e.kind = GenEvent::kError;
+  e.code = 500;
+  e.err_type = "server_error";
+  e.message = why;
+  s.job->push(std::move(e));
+  s.job.reset();
+  s.parser.reset();
+  s.phase = Slot::kFree;
+  std::lock_guard<std::mutex> l(qmu_);
+  active_--;
+}
+
+// ---------------------------------------------------------------- prompt cache
+void Engine::add_ckpt(Slot& s, int pos) {
+  dec_.select(s.id);
+  if (pos != dec_.position()) return;
+  for (const Ckpt& c : s.live.ckpts)
+    if (c.pos == pos) return;
+  if ((int)s.live.ckpts.size() >= opt_.max_ckpts && !s.live.ckpts.empty())
+    s.live.ckpts.erase(s.live.ckpts.begin() + (s.live.ckpts.size() > 1 ? 1 : 0));
+  auto st = new_state();
+  dec_.state_save(st->card);
+  s.live.ckpts.push_back({pos, st});
+  std::sort(s.live.ckpts.begin(), s.live.ckpts.end(), [](const Ckpt& a, const Ckpt& b) { return a.pos < b.pos; });
+}
+
+// Copy the slot's live sequence to host RAM: KV rows, the state at its end, its checkpoints (shared). `held`: host bytes
+// the caller holds outside swapped_ (a sequence taken out to be loaded), counted against the budget.
 // make_room can drop swapped sequences and live checkpoints: callers must not keep iterators or indexes into them.
-void Engine::swap_out_live(size_t held) {
-  const int L = (int)live_.toks.size();
+void Engine::swap_out_live(Slot& s, size_t held) {
+  dec_.select(s.id);
+  const int L = (int)s.live.toks.size();
   const size_t kvb = kv_tok_bytes_ * (size_t)L, need = kvb * ncards_ + sbytes_ * ncards_ + held;
   // larger than the whole budget: do not empty the cache for a copy that cannot fit
   if (need > (opt_.cache_ram_mb << 20)) {
@@ -214,29 +584,31 @@ void Engine::swap_out_live(size_t held) {
     return;
   }
   const auto t0 = clk::now();
-  Seq s;
-  s.toks = live_.toks;
-  s.ckpts = live_.ckpts;
-  s.used = ++clock_;
-  if (s.ckpts.empty() || s.ckpts.back().pos != L) {
+  Seq q;
+  q.toks = s.live.toks;
+  q.ckpts = s.live.ckpts;
+  q.used = ++clock_;
+  if (q.ckpts.empty() || q.ckpts.back().pos != L) {
     auto st = new_state();
     dec_.state_save(st->card);
-    s.ckpts.push_back({L, st});
+    q.ckpts.push_back({L, st});
   }
-  s.kv.resize(ncards_);
+  q.kv.resize(ncards_);
   std::vector<uint8_t*> ptr;
-  for (auto& v : s.kv) {
+  for (auto& v : q.kv) {
     v.resize(kvb);
     ptr.push_back(v.data());
   }
   dec_.kv_to_host(ptr, 0, L);
   dec_.state_wait();
-  swapped_.push_back(std::move(s));
-  log("cache: saved a sequence of %d tokens to RAM in %.0f ms (%zu MB in use)", L, ms_between(t0, clk::now()),
-      ram_used() >> 20);
+  swapped_.push_back(std::move(q));
+  log("cache: saved a sequence of %d tokens from slot %d to RAM in %.0f ms (%zu MB in use)", L, s.id,
+      ms_between(t0, clk::now()), ram_used() >> 20);
 }
 
-int Engine::prepare(const std::vector<int>& P) {
+int Engine::prepare(Slot& s, const std::vector<int>& P) {
+  dec_.select(s.id);
+  Seq& live = s.live;
   const int n = (int)P.size();
   const int limit = n - 1;  // the last prompt token is always read (its logits start the generation)
   auto lcp = [&](const std::vector<int>& a) {
@@ -251,278 +623,71 @@ int Engine::prepare(const std::vector<int>& P) {
       if (c[i].pos <= k) b = i;
     return b;
   };
-  const int L = (int)live_.toks.size();
-  const int ml = lcp(live_.toks);
+  const int L = (int)live.toks.size();
+  const int ml = lcp(live.toks);
   int reuse_live = 0, ci_live = -1;
   if (ml == L) reuse_live = L;
   else {
-    ci_live = best_ckpt(live_.ckpts, ml);
-    reuse_live = ci_live >= 0 ? live_.ckpts[ci_live].pos : 0;
+    ci_live = best_ckpt(live.ckpts, ml);
+    reuse_live = ci_live >= 0 ? live.ckpts[ci_live].pos : 0;
   }
   auto best = swapped_.end();
   int reuse_sw = 0, ci_sw = -1;
   for (auto it = swapped_.begin(); it != swapped_.end(); ++it) {
+    if ((int)it->toks.size() > s.n_ctx) continue;  // from a larger slot: does not fit this one
     const int ci = best_ckpt(it->ckpts, lcp(it->toks));
     if (ci >= 0 && it->ckpts[ci].pos > reuse_sw) { reuse_sw = it->ckpts[ci].pos; best = it; ci_sw = ci; }
   }
   if (best != swapped_.end() && reuse_sw > reuse_live) {
     // Take the sequence out of the list first: swap_out_live can drop swapped sequences to make room, and `best`
     // would then point to a freed list node (heap corruption, seen when a ~150k-token sequence filled the budget).
-    Seq s = std::move(*best);
+    Seq q = std::move(*best);
     swapped_.erase(best);
     size_t held = 0;
-    for (const auto& v : s.kv) held += v.size();
-    if (L >= opt_.min_swap_tokens) swap_out_live(held);
+    for (const auto& v : q.kv) held += v.size();
+    if (L >= opt_.min_swap_tokens) swap_out_live(s, held);
+    dec_.select(s.id);
     const auto t0 = clk::now();
     std::vector<const uint8_t*> ptr;
-    for (auto& v : s.kv) ptr.push_back(v.data());
-    dec_.kv_from_host(ptr, 0, (int)s.toks.size());  // whole block: the host layout is per head, [toks.size()] rows
-    dec_.state_load(s.ckpts[ci_sw].st->card, reuse_sw);
-    live_ = Seq{};
-    live_.toks.assign(s.toks.begin(), s.toks.begin() + reuse_sw);
-    for (const Ckpt& c : s.ckpts)
-      if (c.pos <= reuse_sw) live_.ckpts.push_back(c);
-    log("cache: loaded a sequence from RAM, reuse %d of %zu tokens, %.0f ms", reuse_sw, s.toks.size(),
+    for (auto& v : q.kv) ptr.push_back(v.data());
+    dec_.kv_from_host(ptr, 0, (int)q.toks.size());  // whole block: the host layout is per head, [toks.size()] rows
+    dec_.state_load(q.ckpts[ci_sw].st->card, reuse_sw);
+    live = Seq{};
+    live.toks.assign(q.toks.begin(), q.toks.begin() + reuse_sw);
+    for (const Ckpt& c : q.ckpts)
+      if (c.pos <= reuse_sw) live.ckpts.push_back(c);
+    log("cache: loaded a sequence from RAM into slot %d, reuse %d of %zu tokens, %.0f ms", s.id, reuse_sw, q.toks.size(),
         ms_between(t0, clk::now()));
     return reuse_sw;
   }
   if (reuse_live < L) {
     // Hold the restart state: swap_out_live can drop live checkpoints to make room, ci_live among them.
-    const Ckpt restart = ci_live >= 0 ? live_.ckpts[ci_live] : Ckpt{0, nullptr};
-    if (L >= opt_.min_swap_tokens && 2 * (size_t)reuse_live < (size_t)L) swap_out_live();
+    const Ckpt restart = ci_live >= 0 ? live.ckpts[ci_live] : Ckpt{0, nullptr};
+    if (L >= opt_.min_swap_tokens && 2 * (size_t)reuse_live < (size_t)L) swap_out_live(s);
+    dec_.select(s.id);
     if (reuse_live > 0) dec_.state_load(restart.st->card, reuse_live);
-    live_.toks.resize(reuse_live);
-    while (!live_.ckpts.empty() && live_.ckpts.back().pos > reuse_live) live_.ckpts.pop_back();
-    if (reuse_live > 0 && (live_.ckpts.empty() || live_.ckpts.back().pos != reuse_live)) live_.ckpts.push_back(restart);
-    log("cache: prefix %d of %d live tokens matches, restart at %d", ml, L, reuse_live);
+    live.toks.resize(reuse_live);
+    while (!live.ckpts.empty() && live.ckpts.back().pos > reuse_live) live.ckpts.pop_back();
+    if (reuse_live > 0 && (live.ckpts.empty() || live.ckpts.back().pos != reuse_live)) live.ckpts.push_back(restart);
+    log("cache: slot %d: prefix %d of %d live tokens matches, restart at %d", s.id, ml, L, reuse_live);
   }
   if (reuse_live == 0) {
     dec_.reset();
-    live_.toks.clear();
-    live_.ckpts.clear();
+    live.toks.clear();
+    live.ckpts.clear();
   }
   return reuse_live;
 }
 
-void Engine::prefill_with_ckpts(Job& j, const GenRequest& R, int from) {
-  const std::vector<int>& P = R.prompt;
-  const int n = (int)P.size();
-  std::vector<int> bnd;  // positions of <|im_start|> (message starts)
-  for (int i = 0; i < n; i++)
-    if (P[i] == im_start_) bnd.push_back(i);
-  std::vector<int> cps;
-  if (bnd.size() >= 2) {
-    cps.push_back(bnd[1]);               // end of the first turn (the system turn when there is one)
-    cps.push_back(bnd[bnd.size() - 2]);  // start of the last message
-  }
-  if (!bnd.empty()) cps.push_back(bnd.back());  // start of the generation prompt
-  // Near the end of a long last message: a request that changes only the end of that message (a regenerate, a new
-  // question about the same long document) restarts here instead of at the last 16k checkpoint (llama.cpp keeps a
-  // checkpoint shortly before the end of each prompt for the same reason).
-  if (bnd.size() >= 2) {
-    const int near_end = (bnd.back() - 512) / 256 * 256;
-    if (near_end > bnd[bnd.size() - 2] + 1024) cps.push_back(near_end);
-  }
-  for (const ImageSpan& s : R.images) cps.push_back(s.start + s.plan.n_tokens + 1);  // after <|vision_end|>: a new
-                                                                                     // question on the same image
-  for (int p = opt_.ckpt_every; p < n; p += opt_.ckpt_every) cps.push_back(p);
-  std::sort(cps.begin(), cps.end());
-  cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-  // cancel checks between chunks (about 3 s); the layer split reads several batches per call, so its cards work on
-  // different batches at the same time (Decoder::prefill_chunk)
-  const int kChunk = dec_.prefill_chunk();
-  // Text rows use position = cache row - delta; with images every row gets explicit positions (R.rope).
-  if (R.images.empty() && dec_.rope_delta() != 0) dec_.set_rope_delta(0);
-  std::vector<int> ids;
-  int pos = from;
-  size_t ci = 0;
-  while (pos < n) {
-    while (ci < cps.size() && cps[ci] <= pos) ci++;
-    int next = std::min(n, pos + kChunk);
-    if (ci < cps.size() && cps[ci] < next) next = cps[ci];
-    // a segment holds the rows of at most one image (the decoder has one image buffer), with any text around it
-    const ImageSpan* im = nullptr;
-    for (const ImageSpan& s : R.images) {
-      const int e = s.start + s.plan.n_tokens;
-      if (e <= pos) continue;
-      if (s.start >= next) break;
-      if (!im) { im = &s; continue; }
-      next = s.start;  // a second image: it starts the next segment
-      break;
-    }
-    ids.assign(P.begin() + pos, P.begin() + next);
-    if (im) {
-      load_image(*im);
-      const int a = std::max(pos, im->start), b = std::min(next, im->start + im->plan.n_tokens);
-      for (int i = a; i < b; i++) ids[i - pos] = -1 - (i - im->start);  // decoder input: row of the image buffer
-    }
-    dec_.prefill(ids.data(), next - pos, R.rope.empty() ? nullptr : R.rope.data() + 3 * (size_t)pos);
-    live_.toks.insert(live_.toks.end(), P.begin() + pos, P.begin() + next);
-    pos = next;
-    if (ci < cps.size() && cps[ci] == pos) add_ckpt(pos);
-    if (j.cancel) return;
-  }
-  // decode positions after the prompt: cache row - delta, the last prompt row being a text row
-  if (!R.rope.empty()) dec_.set_rope_delta(n - (R.rope[3 * (size_t)(n - 1)] + 1));
-}
-
-// Bring the lookup index to live_.toks: cut it back to the common prefix, then add the rest.
-void Engine::sync_lookup() {
-  const std::vector<int>& a = look_.tokens();
-  const std::vector<int>& b = live_.toks;
+// Bring the slot's lookup index to its live tokens: cut it back to the common prefix, then add the rest.
+void Engine::sync_lookup(Slot& s) {
+  const std::vector<int>& a = s.look.tokens();
+  const std::vector<int>& b = s.live.toks;
   size_t k = 0;
   const size_t m = std::min(a.size(), b.size());
   while (k < m && a[k] == b[k]) k++;
-  look_.truncate((int)k);
-  look_.push(b.data() + k, (int)(b.size() - k));
-}
-
-void Engine::run(Job& j) {
-  GenRequest& R = j.req;
-  if (j.cancel) return;
-  const auto t0 = clk::now();
-  const int n = (int)R.prompt.size();
-  int reuse = 0;
-  try {
-    if (n < 1) throw std::runtime_error("empty prompt");
-    if (n > capacity()) throw std::runtime_error("prompt longer than the context");
-    reuse = prepare(R.prompt);
-    prefill_with_ckpts(j, R, reuse);
-    if (j.cancel) {
-      log("%s cancelled while reading the prompt (%d of %d tokens read)", R.tag.c_str(), (int)live_.toks.size(), n);
-      return;
-    }
-    const auto t1 = clk::now();
-
-    StreamParser parser(tok_, R.thinking, R.tools);
-    int n_gen = 0, draft_n = 0, draft_acc = 0, look_n = 0, look_acc = 0;
-    std::string finish = "length", raw;
-    std::vector<int> gen_ids;
-    const int max_gen = R.max_tokens < 0 ? capacity() : R.max_tokens;
-    // Consume one emitted token. Returns true when generation stops at it.
-    auto consume = [&](int t) -> bool {
-      n_gen++;
-      if (tok_.is_eog(t)) { finish = "stop"; return true; }
-      gen_ids.push_back(t);
-      ParseDelta d = parser.push(t);
-      if (!d.empty()) j.push(GenEvent{GenEvent::kDelta, std::move(d)});
-      if (!R.stop.empty()) {
-        const size_t old = raw.size();
-        raw += tok_.piece(t);
-        for (const std::string& s : R.stop) {
-          if (s.empty()) continue;
-          const size_t from = old >= s.size() ? old - s.size() + 1 : 0;
-          if (raw.find(s, from) != std::string::npos) { finish = "stop"; return true; }
-        }
-      }
-      if (n_gen >= max_gen) { finish = "length"; return true; }
-      return false;
-    };
-    bool stop = false;
-    int pending = 0;
-    if (max_gen > 0) {
-      pending = dec_.start(R.sp, R.rng_start);
-      stop = consume(pending);
-      if (opt_.lookup_min > 0) {
-        sync_lookup();
-        look_.push(pending);
-      }
-    } else {
-      stop = true;
-    }
-    while (!stop) {
-      if (j.cancel) { finish = "cancel"; break; }
-      if (dec_.position() + 2 * Decoder::kMaxT + 1 > dec_.n_ctx()) { finish = "length"; break; }
-      int out[Decoder::kMaxT];
-      // drafts: prompt lookup when the end of the sequence (live_.toks + pending) repeats an earlier place long
-      // enough, else the MTP head
-      int look[Decoder::kDrafts];
-      bool use_look = false;
-      if (opt_.lookup_min > 0) {
-        const LookupHit h = look_.propose(look, Decoder::kDrafts);
-        if (h.n > 0 && h.match >= opt_.lookup_min) {
-          use_look = true;
-          for (int i = h.n; i < Decoder::kDrafts; i++) look[i] = look[h.n - 1];
-        }
-      }
-      const int k = dec_.spec_step(out, use_look ? look : nullptr);
-      draft_n += Decoder::kDrafts;
-      draft_acc += k - 1;
-      if (use_look) { look_n++; look_acc += k - 1; }
-      int used = k;
-      for (int i = 0; i < k; i++)
-        if (consume(out[i])) { used = i + 1; stop = true; break; }
-      if (opt_.lookup_min > 0) look_.push(out, used);
-      if (used < k) dec_.keep_from_last_step(used);
-      live_.toks.push_back(pending);
-      for (int i = 0; i + 1 < used; i++) live_.toks.push_back(out[i]);
-      pending = out[used - 1];
-    }
-    if ((int)live_.toks.size() != dec_.position())
-      throw std::runtime_error("internal: token list and decoder position differ");
-    ParseDelta last = parser.finish();
-    if (!last.empty()) j.push(GenEvent{GenEvent::kDelta, std::move(last)});
-    const auto t2 = clk::now();
-    live_.used = ++clock_;
-
-    GenEvent e;
-    e.kind = GenEvent::kDone;
-    e.finish_reason = finish == "stop" && !parser.tool_calls().empty() ? "tool_calls" : finish;
-    if (finish == "cancel") e.finish_reason = "stop";
-    e.reasoning = parser.reasoning();
-    e.content = parser.content();
-    e.raw = tok_.decode(gen_ids);
-    e.tool_calls = parser.tool_calls();
-    const double pms = ms_between(t0, t1), gms = ms_between(t1, t2);
-    const int pn = n - reuse;
-    e.timings = ojson{
-        {"cache_n", reuse},
-        {"prompt_n", pn},
-        {"prompt_ms", pms},
-        {"prompt_per_token_ms", pn > 0 ? pms / pn : 0.0},
-        {"prompt_per_second", pms > 0 ? 1e3 * pn / pms : 0.0},
-        {"predicted_n", n_gen},
-        {"predicted_ms", gms},
-        {"predicted_per_token_ms", n_gen > 0 ? gms / n_gen : 0.0},
-        {"predicted_per_second", gms > 0 ? 1e3 * n_gen / gms : 0.0},
-    };
-    if (draft_n > 0) {
-      e.timings["draft_n"] = draft_n;
-      e.timings["draft_n_accepted"] = draft_acc;
-      if (opt_.lookup_min > 0) {  // own fields: steps that used prompt lookup drafts, their accepted drafts
-        e.timings["lookup_steps"] = look_n;
-        e.timings["lookup_accepted"] = look_acc;
-      }
-    }
-    e.usage = ojson{
-        {"completion_tokens", n_gen},
-        {"prompt_tokens", n},
-        {"total_tokens", n + n_gen},
-        {"prompt_tokens_details", ojson{{"cached_tokens", reuse}}},
-    };
-    log("%s prompt %d (cached %d) %.0f ms %.0f t/s | gen %d %.0f ms %.1f t/s, drafts %d/%d (lookup steps %d, %d/%d) | %s "
-        "| ctx %d", R.tag.c_str(), n, reuse, pms, pms > 0 ? 1e3 * pn / pms : 0.0, n_gen, gms,
-        gms > 0 ? 1e3 * n_gen / gms : 0.0, draft_acc, draft_n, look_n, look_acc, look_n * Decoder::kDrafts,
-        finish.c_str(), dec_.position());
-    j.push(std::move(e));
-  } catch (const std::exception& ex) {
-    log("%s error: %s", R.tag.c_str(), ex.what());
-    // the decoder state is unknown: drop the live sequence
-    live_ = Seq{};
-    try {
-      dec_.reset();
-    } catch (const std::exception& ex2) {
-      // a sticky CUDA error (e.g. an illegal address) makes every later call fail: stop the process
-      log("fatal: the GPU state cannot be recovered (%s); exiting", ex2.what());
-      std::_Exit(3);
-    }
-    GenEvent e;
-    e.kind = GenEvent::kError;
-    e.code = 500;
-    e.err_type = "server_error";
-    e.message = ex.what();
-    j.push(std::move(e));
-  }
+  s.look.truncate((int)k);
+  s.look.push(b.data() + k, (int)(b.size() - k));
 }
 
 }  // namespace q27

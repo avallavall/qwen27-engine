@@ -114,6 +114,17 @@ int main(int argc, char** argv) try {
       double md = 0, mr = 0;
       for (size_t i = 0; i < a.size(); i++) { md = std::max(md, (double)fabsf(a[i] - b[i])); mr = std::max(mr, (double)fabsf(b[i])); }
       printf("  check nc 8 vs 2 x 4: max abs diff %.3g (max |y| %.3g)\n", md, mr);
+      // 16 columns (two column groups in one launch) against two 8-column launches: the same sums, expect 0
+      qgemv(mats[0], xq, xd, y, 16, s);
+      qgemv(mats[0], xq, xd, y2, 8, s);
+      qgemv(mats[0], xq + (size_t)8 * K, xd + (size_t)8 * (K / 32), y2 + (size_t)8 * N, 8, s);
+      CK(cudaStreamSynchronize(s));
+      std::vector<float> c((size_t)16 * N), d((size_t)16 * N);
+      CK(cudaMemcpy(c.data(), y, c.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d.data(), y2, d.size() * 4, cudaMemcpyDeviceToHost));
+      double m16 = 0;
+      for (size_t i = 0; i < c.size(); i++) m16 = std::max(m16, (double)fabsf(c[i] - d[i]));
+      printf("  check nc 16 vs 2 x 8: max abs diff %.3g\n", m16);
     }
 
     // check data for the first matrix, 4 columns

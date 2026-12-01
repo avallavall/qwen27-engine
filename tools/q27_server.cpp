@@ -54,6 +54,12 @@ struct Options {
   std::string draft_vocab = std::to_string(kDraftVocabDefault);
   // prompt lookup drafts: minimum match length (EngineOptions::lookup_min), 0 = off; Q27_LOOKUP_MIN sets the default
   int lookup_min = EngineOptions{}.lookup_min;
+  // requests served at the same time (decoder slots, batched steps); slot_ctx: the context of each slot (else slot 0 the
+  // largest context that fits, the others sub_ctx each)
+  int parallel = 1;
+  std::vector<int> slot_ctx;
+  int sub_ctx = 65536;
+  int busy_chunk = EngineOptions{}.busy_chunk;
 };
 
 struct HttpError : std::runtime_error {
@@ -460,8 +466,8 @@ void Server::chat(const httplib::Request& req, httplib::Response& res) {
   if (n >= eng_.capacity())
     throw HttpError(400, "exceed_context_size_error",
                     "request (" + std::to_string(n) + " tokens) exceeds the available context size (" +
-                        std::to_string(dec_.n_ctx()) + " tokens), try increasing it. This model's maximum context length is " +
-                        std::to_string(dec_.n_ctx()) + " tokens. However, your messages resulted in " + std::to_string(n) +
+                        std::to_string(eng_.max_ctx()) + " tokens), try increasing it. This model's maximum context length is " +
+                        std::to_string(eng_.max_ctx()) + " tokens. However, your messages resulted in " + std::to_string(n) +
                         " tokens.");
   g.thinking = r.thinking;
   g.tools = r.tools;
@@ -629,8 +635,11 @@ void Server::routes(httplib::Server& s) {
   s.Get("/props", [this](const httplib::Request&, httplib::Response& res) {
     ojson params{{"temperature", o_.sp.temp}, {"top_k", o_.sp.top_k}, {"top_p", o_.sp.top_p}, {"min_p", o_.sp.min_p},
                  {"n_predict", -1}, {"max_tokens", -1}};
-    send_json(res, ojson{{"default_generation_settings", ojson{{"n_ctx", dec_.n_ctx()}, {"params", params}}},
-                         {"total_slots", 1},
+    ojson slot_ctx = ojson::array();
+    for (int i = 0; i < dec_.n_slots(); i++) slot_ctx.push_back(dec_.n_ctx(i));
+    send_json(res, ojson{{"default_generation_settings", ojson{{"n_ctx", eng_.max_ctx()}, {"params", params}}},
+                         {"total_slots", dec_.n_slots()},
+                         {"slot_ctx", slot_ctx},
                          {"model_alias", o_.alias},
                          {"model_path", o_.model},
                          {"modalities", ojson{{"vision", venc_ != nullptr}, {"audio", false}}},
@@ -641,7 +650,7 @@ void Server::routes(httplib::Server& s) {
                          {"build_info", fp_}});
   });
   auto models = [this](const httplib::Request&, httplib::Response& res) {
-    ojson meta{{"n_ctx", dec_.n_ctx()}, {"n_ctx_train", m_.hp().ctx_train}, {"n_vocab", m_.hp().vocab}};
+    ojson meta{{"n_ctx", eng_.max_ctx()}, {"n_ctx_train", m_.hp().ctx_train}, {"n_vocab", m_.hp().vocab}};
     ojson mdl{{"id", o_.alias}, {"object", "model"}, {"created", (int64_t)t_start_}, {"owned_by", "q27"}, {"meta", meta}};
     send_json(res, ojson{{"object", "list"}, {"data", ojson::array({mdl})}});
   };
@@ -687,8 +696,12 @@ void usage() {
           "       [--reasoning-effort xhigh|medium|low] [--cache-ram MB] [--alias NAME] [--log-dir DIR]\n"
           "       [--mmproj mmproj.gguf] [--image-min-tokens 1024] [--image-max-tokens 4096]\n"
           "       [--draft-vocab N | file[:N] | 0]   (MTP draft vocabulary; default the first %d ids of data/draft_vocab.bin)\n"
-          "       [--lookup-min N]   (prompt lookup drafts when N or more tokens repeat; default %d, 0 = off)\n",
-          kDraftVocabDefault, EngineOptions{}.lookup_min);
+          "       [--lookup-min N]   (prompt lookup drafts when N or more tokens repeat; default %d, 0 = off)\n"
+          "       [--parallel N]   (requests served at the same time, 1-%d, in one batched step; default 1)\n"
+          "       [--slot-ctx N,N,..]   (context of each of those slots; default: slot 0 the largest that fits, the\n"
+          "                              others --sub-ctx each, %d)\n"
+          "       [--busy-chunk N]   (prompt tokens read per call while other requests are generating; default %d)\n",
+          kDraftVocabDefault, EngineOptions{}.lookup_min, Decoder::kMaxSeq, Options{}.sub_ctx, EngineOptions{}.busy_chunk);
 }
 
 }  // namespace
@@ -727,6 +740,10 @@ int main(int argc, char** argv) try {
     else if (a == "--image-max-tokens") o.img_max = std::stoi(next());
     else if (a == "--draft-vocab") o.draft_vocab = next();
     else if (a == "--lookup-min") o.lookup_min = std::max(0, std::stoi(next()));
+    else if (a == "--parallel" || a == "-np") o.parallel = std::stoi(next());
+    else if (a == "--slot-ctx") o.slot_ctx = parse_devices(next());
+    else if (a == "--sub-ctx") o.sub_ctx = std::stoi(next());
+    else if (a == "--busy-chunk") o.busy_chunk = std::max(0, std::stoi(next()));
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else throw std::runtime_error("unknown option " + a);
   }
@@ -785,33 +802,49 @@ int main(int argc, char** argv) try {
   Tokenizer tok(*model.g_);
   model.g_->release_data();  // the weights are on the cards: the mapped file would stay in RAM for nothing
   const bool q8 = Decoder::kv_q8_from_env();
-  int n_ctx = o.ctx;
-  if (n_ctx <= 0) {
+  if (!o.slot_ctx.empty()) o.parallel = (int)o.slot_ctx.size();
+  if (o.parallel < 1 || o.parallel > Decoder::kMaxSeq)
+    throw std::runtime_error("--parallel: 1 to " + std::to_string(Decoder::kMaxSeq));
+  std::vector<int> slot_ctx = o.slot_ctx;
+  if (slot_ctx.empty()) {
     constexpr size_t MiB = 1 << 20;
     // every card: 1100 MB prefill (2048-token batches) + 300 MB checkpoint staging; card 0 (the desktop): + 600 MB
     // desktop growth; the image encoder's card: + 1536 MB (with two cards: 2000 and 2936 MB, as before)
     std::vector<size_t> reserve;
     for (size_t r = 0; r < o.devices.size(); r++)
       reserve.push_back((1100 + 300 + (r == 0 ? 600 : 0) + (!o.mmproj.empty() && o.devices[r] == o.vision_device ? 1536 : 0)) * MiB);
-    n_ctx = Decoder::fit_ctx(model, reserve, q8);
+    if (o.parallel == 1) slot_ctx = {o.ctx > 0 ? o.ctx : Decoder::fit_ctx(model, reserve, q8)};
+    else slot_ctx = Decoder::fit_slots(model, reserve, q8, o.parallel, o.sub_ctx);
+    if (o.parallel > 1 && o.ctx > 0) slot_ctx[0] = std::min(slot_ctx[0], o.ctx);
   }
-  n_ctx = std::min(n_ctx, model.hp().ctx_train);
-  Decoder dec(model, n_ctx, q8);
-  // warm up: capture the graphs with the default sampling settings
+  for (int& c : slot_ctx) c = std::min(c, model.hp().ctx_train);
+  Decoder dec(model, slot_ctx, q8);
+  const int n_ctx = *std::max_element(slot_ctx.begin(), slot_ctx.end());
+  std::string ctx_list;
+  for (int c : slot_ctx) ctx_list += (ctx_list.empty() ? "" : ", ") + std::to_string(c);
+  // warm up: capture the graphs (one sequence, and the batched steps of 2.. slots)
   {
     const std::vector<int> p = tok.encode("<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n", true);
-    dec.begin(p, o.sp);
-    int out[4];
-    for (int i = 0; i < 3; i++) dec.spec_step(out);
+    int out[Decoder::kMaxSeq][Decoder::kMaxT], cnt[Decoder::kMaxSeq], ids[Decoder::kMaxSeq];
+    for (int s = 0; s < dec.n_slots(); s++) {
+      dec.select(s);
+      dec.begin(p, o.sp);
+      ids[s] = s;
+    }
+    dec.select(0);
+    for (int i = 0; i < 3; i++) dec.spec_step(out[0]);
     if (o.lookup_min > 0) {
       const int look[Decoder::kDrafts] = {p[0], p[1], p[2]};
-      dec.spec_step(out, look);
+      dec.spec_step(out[0], look);
     }
-    dec.reset();
+    for (int B = 2; B <= dec.n_slots(); B++)
+      for (int i = 0; i < 2; i++) dec.spec_step_batch(ids, B, out, cnt);
+    for (int s = dec.n_slots() - 1; s >= 0; s--) { dec.select(s); dec.reset(); }
   }
   EngineOptions eo;
   eo.cache_ram_mb = o.cache_ram_mb;
   eo.lookup_min = o.lookup_min;
+  eo.busy_chunk = o.busy_chunk;
   // the image encoder goes on the last card (card 1: card 0 drives the desktop), after the decoder took its context
   std::unique_ptr<VisionEncoder> venc;
   if (!o.mmproj.empty()) venc = std::make_unique<VisionEncoder>(o.mmproj, o.vision_device);
@@ -822,8 +855,8 @@ int main(int argc, char** argv) try {
   http.set_write_timeout(600, 0);
   http.set_keep_alive_timeout(30);
   srv.routes(http);
-  // optional second port: the same routes, server object and engine queue (the engine already serves the requests of
-  // httplib's worker threads one at a time)
+  // optional second port: the same routes, server object and engine queue (the engine serves the requests of all
+  // httplib worker threads from its own thread, up to --parallel at a time)
   httplib::Server http2;
   std::thread listen2;
   if (o.port2 > 0) {
@@ -836,10 +869,11 @@ int main(int argc, char** argv) try {
     });
     listen2.detach();
   }
-  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d, KV %s, %d card(s)%s, lookup min %d; listening on "
-          "http://%s:%d%s%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, q8 ? "q8_0" : "f16",
-          (int)o.devices.size(), o.split == "layer" ? " (layer split)" : "", o.lookup_min, o.host.c_str(), o.port,
-          o.port2 > 0 ? (" and :" + std::to_string(o.port2)).c_str() : "", o.api_key.empty() ? "" : " (API key required)");
+  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d (%d slot(s): %s), KV %s, %d card(s)%s, lookup min %d; "
+          "listening on http://%s:%d%s%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, dec.n_slots(),
+          ctx_list.c_str(), q8 ? "q8_0" : "f16", (int)o.devices.size(), o.split == "layer" ? " (layer split)" : "", o.lookup_min,
+          o.host.c_str(), o.port, o.port2 > 0 ? (" and :" + std::to_string(o.port2)).c_str() : "",
+          o.api_key.empty() ? "" : " (API key required)");
   if (!http.listen(o.host, o.port)) {
     fprintf(stderr, "error: cannot listen on %s:%d\n", o.host.c_str(), o.port);
     return 1;
