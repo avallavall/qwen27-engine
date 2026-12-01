@@ -39,6 +39,12 @@ struct Options {
   std::string model, host = "127.0.0.1", api_key, alias = "qwen3.8-27b", log_dir;
   int port = 8081, ctx = 0;
   std::vector<int> devices = {0, 1};
+  // how the model is split over the cards: "tensor" (each card half of every layer; 1 or 2 cards) or "layer" (each
+  // card a range of whole layers; any number of cards). Empty: tensor for 1-2 cards, layer for more.
+  std::string split;
+  std::vector<int> pp_layers;  // layer split: layers per card (empty: Model::default_pp_split)
+  int vision_device = -1;      // card of the image encoder (-1: the last card)
+  int port2 = 0;               // a second port with the same API and queue (e.g. 8082 for the subagent clients)
   SampleParams sp;
   ojson kwargs = ojson{{"reasoning_effort", "medium"}};
   size_t cache_ram_mb = 8192;
@@ -676,6 +682,7 @@ void Server::routes(httplib::Server& s) {
 void usage() {
   fprintf(stderr,
           "usage: q27_server -m <model.gguf> [--host 127.0.0.1] [--port 8081] [--api-key KEY] [--ctx N] [--devices 0,1]\n"
+          "       [--split tensor|layer] [--pp-layers 22,22,20] [--vision-device N] [--port2 N]\n"
           "       [--temp 1.0] [--top-p 0.95] [--top-k 20] [--min-p 0.0] [--chat-template-kwargs JSON]\n"
           "       [--reasoning-effort xhigh|medium|low] [--cache-ram MB] [--alias NAME] [--log-dir DIR]\n"
           "       [--mmproj mmproj.gguf] [--image-min-tokens 1024] [--image-max-tokens 4096]\n"
@@ -702,6 +709,10 @@ int main(int argc, char** argv) try {
     else if (a == "--api-key") o.api_key = next();
     else if (a == "--ctx" || a == "-c") o.ctx = std::stoi(next());
     else if (a == "--devices") o.devices = parse_devices(next());
+    else if (a == "--split") o.split = next();
+    else if (a == "--pp-layers") o.pp_layers = parse_devices(next());
+    else if (a == "--vision-device") o.vision_device = std::stoi(next());
+    else if (a == "--port2") o.port2 = std::stoi(next());
     else if (a == "--temp") o.sp.temp = std::stof(next());
     else if (a == "--top-p") o.sp.top_p = std::stof(next());
     else if (a == "--top-k") o.sp.top_k = std::min(kCand, std::max(1, std::stoi(next())));
@@ -723,7 +734,28 @@ int main(int argc, char** argv) try {
   if (!o.log_dir.empty()) std::filesystem::create_directories(o.log_dir);
 
   const auto t0 = clk::now();
-  Model model(o.model, o.devices);
+  if (o.split.empty()) o.split = o.devices.size() > 2 ? "layer" : "tensor";
+  if (o.split != "layer" && o.split != "tensor") throw std::runtime_error("--split: tensor or layer");
+  if (o.split == "tensor") o.pp_layers.clear();
+  if (o.split == "layer" && o.pp_layers.empty()) {
+    // the split (and the image encoder's card) that leaves room for the longest context, from the free VRAM now
+    constexpr size_t MiB = 1 << 20;
+    std::vector<size_t> res;
+    for (size_t r = 0; r < o.devices.size(); r++) res.push_back((1100 + 300 + (r == 0 ? 600 : 0)) * MiB);
+    int vis = -1, est = 0;
+    for (size_t r = 0; r < o.devices.size(); r++) if (o.devices[r] == o.vision_device) vis = (int)r;
+    o.pp_layers = Model::plan_pp_split(o.model, o.devices, res, Decoder::kv_q8_from_env(), o.mmproj.empty() ? 0 : 1536 * MiB,
+                                       &vis, &est);
+    if (!o.mmproj.empty() && o.vision_device < 0) o.vision_device = o.devices[vis];
+    fprintf(stderr, "layer split planned for about %d tokens of context\n", est);
+  }
+  if (o.vision_device < 0) o.vision_device = o.devices.back();
+  if (o.split == "layer") {
+    std::string s;
+    for (size_t r = 0; r < o.devices.size(); r++) s += (r ? ", card " : "card ") + std::to_string(o.devices[r]) + ": " + std::to_string(o.pp_layers[r]);
+    fprintf(stderr, "layer split: %s layers; image encoder on card %d\n", s.c_str(), o.vision_device);
+  }
+  Model model(o.model, o.devices, o.pp_layers);
   // draft vocabulary: before the Decoder, whose graphs capture it
   if (o.draft_vocab != "0") {
     std::string path = "data/draft_vocab.bin";
@@ -745,7 +777,7 @@ int main(int argc, char** argv) try {
     model.set_draft_vocab({});
   }
   const std::string& tpl = model.g_->get_str("tokenizer.chat_template");
-  if (sha256_hex(tpl) != chat_template_sha256()) {
+  if (!chat_template_known(sha256_hex(tpl))) {
     fprintf(stderr, "error: the model's chat template differs from the one this server implements (sha256 %s)\n",
             sha256_hex(tpl).c_str());
     return 1;
@@ -756,9 +788,11 @@ int main(int argc, char** argv) try {
   int n_ctx = o.ctx;
   if (n_ctx <= 0) {
     constexpr size_t MiB = 1 << 20;
-    // card 0: 600 MB desktop growth + 300 MB checkpoint staging + 1100 MB prefill (2048-token batches);
-    // card 1: 1536 MB vision + 300 + 1100
-    const std::vector<size_t> reserve = {(1100 + 300 + 600) * MiB, (1100 + 300 + 1536) * MiB};
+    // every card: 1100 MB prefill (2048-token batches) + 300 MB checkpoint staging; card 0 (the desktop): + 600 MB
+    // desktop growth; the image encoder's card: + 1536 MB (with two cards: 2000 and 2936 MB, as before)
+    std::vector<size_t> reserve;
+    for (size_t r = 0; r < o.devices.size(); r++)
+      reserve.push_back((1100 + 300 + (r == 0 ? 600 : 0) + (!o.mmproj.empty() && o.devices[r] == o.vision_device ? 1536 : 0)) * MiB);
     n_ctx = Decoder::fit_ctx(model, reserve, q8);
   }
   n_ctx = std::min(n_ctx, model.hp().ctx_train);
@@ -780,7 +814,7 @@ int main(int argc, char** argv) try {
   eo.lookup_min = o.lookup_min;
   // the image encoder goes on the last card (card 1: card 0 drives the desktop), after the decoder took its context
   std::unique_ptr<VisionEncoder> venc;
-  if (!o.mmproj.empty()) venc = std::make_unique<VisionEncoder>(o.mmproj, o.devices.back());
+  if (!o.mmproj.empty()) venc = std::make_unique<VisionEncoder>(o.mmproj, o.vision_device);
   Engine eng(model, dec, tok, eo, venc.get());
   Server srv(o, model, dec, tok, eng, venc.get());
   httplib::Server http;
@@ -788,9 +822,24 @@ int main(int argc, char** argv) try {
   http.set_write_timeout(600, 0);
   http.set_keep_alive_timeout(30);
   srv.routes(http);
-  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d, KV %s, %d card(s), lookup min %d; listening on "
-          "http://%s:%d%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, q8 ? "q8_0" : "f16",
-          (int)o.devices.size(), o.lookup_min, o.host.c_str(), o.port, o.api_key.empty() ? "" : " (API key required)");
+  // optional second port: the same routes, server object and engine queue (the engine already serves the requests of
+  // httplib's worker threads one at a time)
+  httplib::Server http2;
+  std::thread listen2;
+  if (o.port2 > 0) {
+    http2.set_read_timeout(600, 0);
+    http2.set_write_timeout(600, 0);
+    http2.set_keep_alive_timeout(30);
+    srv.routes(http2);
+    listen2 = std::thread([&] {
+      if (!http2.listen(o.host, o.port2)) fprintf(stderr, "error: cannot listen on %s:%d\n", o.host.c_str(), o.port2);
+    });
+    listen2.detach();
+  }
+  fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d, KV %s, %d card(s)%s, lookup min %d; listening on "
+          "http://%s:%d%s%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, q8 ? "q8_0" : "f16",
+          (int)o.devices.size(), o.split == "layer" ? " (layer split)" : "", o.lookup_min, o.host.c_str(), o.port,
+          o.port2 > 0 ? (" and :" + std::to_string(o.port2)).c_str() : "", o.api_key.empty() ? "" : " (API key required)");
   if (!http.listen(o.host, o.port)) {
     fprintf(stderr, "error: cannot listen on %s:%d\n", o.host.c_str(), o.port);
     return 1;

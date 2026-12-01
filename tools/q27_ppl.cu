@@ -191,7 +191,23 @@ int main(int argc, char** argv) try {
     return 0;
   }
 
-  std::ofstream out(argv[3], std::ios::binary);
+  // Q27_KLD_BASE=<base file written by this tool or llama-perplexity for the same tokens>: also the KLD of that file's
+  // distributions against this run's (e.g. a Q8_0 run as the reference for lower-bit files).
+  std::ifstream kin;
+  Kld kb;
+  if (const char* kf = getenv("Q27_KLD_BASE")) {
+    kin.open(kf, std::ios::binary);
+    if (!kin) throw std::runtime_error(std::string("cannot open ") + kf);
+    char magic[8];
+    uint32_t kh[3];  // n_ctx, n_vocab, n_chunk
+    kin.read(magic, 8);
+    kin.read((char*)kh, 12);
+    if (!kin || memcmp(magic, "_logits_", 8) != 0 || (int)kh[0] != n_ctx || (int)kh[1] != n_vocab)
+      throw std::runtime_error("Q27_KLD_BASE: not a base file for the same tokens");
+    kin.seekg(8 + 12 + (std::streamoff)kh[0] * kh[2] * 4);  // the rows start after the tokens
+  }
+  std::ofstream out;
+  if (std::string(argv[3]) != "-") out.open(argv[3], std::ios::binary);
   out.write("_logits_", 8);
   const uint32_t nc = (uint32_t)n_ctx;
   out.write((const char*)&nc, 4);
@@ -216,12 +232,19 @@ int main(int argc, char** argv) try {
         nll += log_softmax(n_vocab, logits.data(), lp.data(), tk[q + 1]);
         count++;
         out.write((const char*)lp.data(), nv * 2);
+        if (kin.is_open()) {
+          std::vector<uint16_t> bl(nv);
+          kin.read((char*)bl.data(), (size_t)nv * 2);
+          if (!kin) throw std::runtime_error("Q27_KLD_BASE file truncated");
+          kb.add(n_vocab, logits.data(), bl.data(), tk[q + 1]);
+        }
       }
     }
     printf("[%d] ppl %.4f  (%.2f ms per step)\n", c + 1, exp(nll / count), step_ms / steps);
     fflush(stdout);
   }
   printf("final ppl %.4f over %d tokens\n", exp(nll / count), count);
+  if (kin.is_open()) kb.print("against Q27_KLD_BASE");
   return 0;
 } catch (const std::exception& e) {
   fprintf(stderr, "error: %s\n", e.what());

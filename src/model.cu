@@ -9,7 +9,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <numeric>
 
 #include "accept.cuh"
@@ -72,8 +75,116 @@ struct Loader {
 
 }  // namespace
 
-Model::Model(const std::string& path, const std::vector<int>& devices) {
-  if (devices.empty() || devices.size() > 2) throw std::runtime_error("1 or 2 devices");
+std::vector<int> Model::default_pp_split(int n_layer, int n_cards) {
+  std::vector<int> v(n_cards, n_layer / n_cards);
+  int rest = n_layer - n_layer / n_cards * n_cards;
+  for (int r = 0; r < n_cards - 1 && rest > 0; r++, rest--) v[r]++;  // the remainder goes to the first cards
+  v.back() += rest;
+  // the last card also holds the output layer, the MTP block and the draft head (about 4 layers of weights in Q8_0):
+  // move layers from it to the other cards while that evens out the weights
+  for (int k = 0; k < 2 && n_cards > 1; k++) { v.back()--; v[k % (n_cards - 1)]++; }
+  return v;
+}
+
+std::vector<int> Model::plan_pp_split(const std::string& path, const std::vector<int>& devices,
+                                      const std::vector<size_t>& reserve, bool kv_q8, size_t vision_bytes,
+                                      int* vision_card, int* ctx_out) {
+  const Hparams hp;
+  const int nc = (int)devices.size(), NL = hp.n_layer;
+  GGUF g(path);
+  std::vector<double> lb(NL, 0.0);  // weight bytes per layer
+  double out_b = 0, mtp_b = 0, embd_b = 0, out_row = 0;
+  for (const auto& t : g.tensors()) {
+    if (t.name.rfind("blk.", 0) == 0) {
+      const int il = atoi(t.name.c_str() + 4);
+      if (il < NL) lb[il] += (double)t.nbytes;
+      else mtp_b += (double)t.nbytes * (qmat_supported(t.type) ? 0.7 : 1.0);  // re-quantized to Q4_K (at most 0.69x)
+    } else if (t.name == "output.weight") {
+      out_b = (double)t.nbytes;
+      out_row = (double)t.row_bytes();
+    } else if (t.name == "token_embd.weight") {
+      embd_b = (double)t.nbytes;
+    }
+  }
+  const char* eh = getenv("Q27_EMBD_HOST");
+  const bool embd_vram = eh ? eh[0] != '1' : embd_b <= (double)((uint64_t)600 << 20);
+  const double last_extra = out_b + mtp_b + 32768.0 * out_row + 256.0 * 4 * 2 * 5120;  // + draft head, norms
+  const double state_b = 4.0 * ((2.0 * hp.ssm_k_heads * hp.ssm_dim + hp.ssm_v_heads * hp.ssm_dim) * (hp.conv_k - 1) +
+                                 (double)hp.ssm_v_heads * hp.ssm_dim * hp.ssm_dim) * 4.0;
+  const double kv_b = 2.0 * (double)kv_cache_bytes(hp.n_head_kv, 1, kv_q8);  // K and V of one layer, per token
+  std::vector<double> freeb(nc);
+  for (int r = 0; r < nc; r++) {
+    CK(cudaSetDevice(devices[r]));
+    size_t f, tot;
+    CK(cudaMemGetInfo(&f, &tot));
+    freeb[r] = (double)f - (r < (int)reserve.size() ? (double)reserve[r] : 0.0) - (double)(96 << 20);
+  }
+  // prefix sums over the layers
+  std::vector<double> wsum(NL + 1, 0), ssum(NL + 1, 0), asum(NL + 1, 0);
+  for (int il = 0; il < NL; il++) {
+    wsum[il + 1] = wsum[il] + lb[il];
+    ssum[il + 1] = ssum[il] + (hp.is_attn(il) ? 0.0 : state_b);
+    asum[il + 1] = asum[il] + (hp.is_attn(il) ? 1.0 : 0.0);
+  }
+  // tokens of KV cache that card r fits with layers [a, b)
+  auto cap = [&](int r, int a, int b, int vis) {
+    const bool first = r == 0, last = r == nc - 1;
+    double left = freeb[r] - (wsum[b] - wsum[a]) - (ssum[b] - ssum[a]) - (last ? last_extra : 0.0) -
+                  ((first || last) && embd_vram ? embd_b : 0.0) - (r == vis ? (double)vision_bytes : 0.0);
+    const double per = kv_b * ((asum[b] - asum[a]) + (last ? 1.0 : 0.0));
+    if (left < 0) return -1.0;
+    return per > 0 ? left / per : 1e12;
+  };
+  std::vector<int> best;
+  double best_min = -2;
+  int best_vis = vision_card && *vision_card >= 0 ? *vision_card : nc - 1;
+  const int v0 = vision_card && *vision_card >= 0 ? *vision_card : (vision_bytes ? 0 : -1);
+  const int v1 = vision_card && *vision_card >= 0 ? *vision_card : (vision_bytes ? nc - 1 : -1);
+  for (int vis = v0; vis <= v1; vis++) {
+    // recursive search over contiguous splits (nc is small)
+    std::vector<int> cur(nc);
+    std::function<void(int, int, double)> rec = [&](int r, int a, double mn) {
+      if (r == nc - 1) {
+        if (NL - a < 1) return;
+        cur[r] = NL - a;
+        const double m = std::min(mn, cap(r, a, NL, vis));
+        if (m > best_min) { best_min = m; best = cur; best_vis = vis; }
+        return;
+      }
+      for (int n = 1; a + n <= NL - (nc - 1 - r); n++) {
+        cur[r] = n;
+        const double c = cap(r, a, a + n, vis);
+        if (c <= best_min) continue;  // cannot beat the best
+        rec(r + 1, a + n, std::min(mn, c));
+      }
+    };
+    rec(0, 0, 1e18);
+  }
+  if (best.empty()) best = default_pp_split(NL, nc);
+  if (vision_card) *vision_card = best_vis;
+  if (ctx_out) *ctx_out = (int)std::max(0.0, std::min((double)hp.ctx_train, best_min));
+  return best;
+}
+
+Model::Model(const std::string& path, const std::vector<int>& devices, const std::vector<int>& pp_layers_in) {
+  if (devices.empty()) throw std::runtime_error("no devices");
+  // Without an explicit split (tools): Q27_SPLIT=layer, or more than 2 cards, selects the pipeline split with
+  // Q27_PP_LAYERS=a,b,... layers per card (default: default_pp_split).
+  std::vector<int> pp_layers = pp_layers_in;
+  if (pp_layers.empty()) {
+    const char* e = getenv("Q27_SPLIT");
+    if ((e && strcmp(e, "layer") == 0) || devices.size() > 2) {
+      if (const char* l = getenv("Q27_PP_LAYERS")) {
+        for (const char* p = l; *p;) { pp_layers.push_back(atoi(p)); while (*p && *p != ',') p++; if (*p) p++; }
+      } else {
+        pp_layers = default_pp_split(hp_.n_layer, (int)devices.size());
+      }
+    }
+  }
+  pp_ = !pp_layers.empty();
+  if (pp_ && pp_layers.size() != devices.size()) throw std::runtime_error("pipeline split: one layer count per device");
+  if (!pp_ && devices.size() > 2) throw std::runtime_error("tensor parallel: 1 or 2 devices (more cards need the pipeline split)");
+  tp_ = pp_ ? 1 : (int)devices.size();
   g_ = std::make_unique<GGUF>(path);
   const GGUF& g = *g_;
   if (g.get_str("general.architecture") != "qwen35") throw std::runtime_error("not a qwen35 model");
@@ -99,12 +210,16 @@ Model::Model(const std::string& path, const std::vector<int>& devices) {
   hp_.eps = (float)g.get_float("qwen35.attention.layer_norm_rms_epsilon");
   hp_.ctx_train = (int)g.get_int("qwen35.context_length");
 
-  // Embedding table (IQ2_S, 407 MB): a copy in each card's VRAM (load_shard). Q27_EMBD_HOST=1: one copy in pinned
-  // host memory, mapped into both cards (the old path; each row read crosses PCIe).
+  // Embedding table (IQ2_S 407 MB, or Q6_K / Q8_0 / BF16): a copy in each card's VRAM that reads it (load_shard).
+  // Q27_EMBD_HOST=1, and by default a table over 600 MB: one copy in pinned host memory, mapped into the cards (each
+  // row read crosses PCIe: 4 rows per decode pass, a batch of rows per prompt pass). Q27_EMBD_HOST=0 forces VRAM.
   const GTensor& te = g.tensor("token_embd.weight");
-  if (te.type != GType::IQ2_S) throw std::runtime_error("token_embd: expected IQ2_S");
+  tok_embd_type = te.type;
+  if (te.type != GType::IQ2_S && te.type != GType::Q6_K && te.type != GType::Q8_0 && te.type != GType::BF16)
+    throw std::runtime_error(std::string("token_embd: type ") + gtype_name(te.type) + " not supported (IQ2_S, Q6_K, Q8_0, BF16)");
   tok_embd_row_bytes = te.row_bytes();
-  if (const char* e = getenv("Q27_EMBD_HOST"); e && e[0] == '1') {
+  const char* eh = getenv("Q27_EMBD_HOST");
+  if (eh ? eh[0] == '1' : te.nbytes > ((uint64_t)600 << 20)) {
     CK(cudaHostAlloc(&tok_embd, te.nbytes, cudaHostAllocMapped | cudaHostAllocPortable));
     memcpy(tok_embd, te.data, te.nbytes);
   }
@@ -115,7 +230,7 @@ Model::Model(const std::string& path, const std::vector<int>& devices) {
   {
     const char* e = getenv("Q27_MTP_TYPE");
     const GType to = parse_gtype(e ? e : "q4_k");
-    if (to != GType::Q6_K) mtp_job_ = std::async(std::launch::async, [this, to] {
+    if (to == GType::Q4_K || to == GType::IQ4_XS) mtp_job_ = std::async(std::launch::async, [this, to] {
       const GGUF& g = *g_;
       const auto t0 = std::chrono::steady_clock::now();
       for (const char* n : {"ffn_gate", "ffn_up", "ffn_down", "attn_q", "attn_k", "attn_v", "attn_output", "nextn.eh_proj"}) {
@@ -132,15 +247,29 @@ Model::Model(const std::string& path, const std::vector<int>& devices) {
     });
   }
 
-  const int tp = (int)devices.size();
-  shards.resize(tp);
-  for (int r = 0; r < tp; r++) {
-    shards[r].dev = devices[r];
-    shards[r].rank = r;
-    load_shard(shards[r], tp);
+  const int nc = (int)devices.size();
+  shards.resize(nc);
+  int l = 0;
+  for (int r = 0; r < nc; r++) {
+    Shard& sh = shards[r];
+    sh.dev = devices[r];
+    sh.rank = r;
+    if (pp_) {
+      if (pp_layers[r] < 1) throw std::runtime_error("pipeline split: every card needs at least one layer");
+      sh.l0 = l;
+      sh.l1 = l += pp_layers[r];
+      sh.first = r == 0;
+      sh.last = r == nc - 1;
+    } else {
+      sh.l0 = 0;
+      sh.l1 = hp_.n_layer;
+    }
   }
+  if (pp_ && l != hp_.n_layer) throw std::runtime_error("pipeline split: the layer counts must add up to " + std::to_string(hp_.n_layer));
+  for (int r = 0; r < nc; r++) load_shard(shards[r], tp_);
   if (mtp_job_.valid()) mtp_job_.get();  // the re-quantized MTP layer (rethrows its errors)
-  for (int r = 0; r < tp; r++) load_mtp(shards[r], tp);
+  for (int r = 0; r < nc; r++)
+    if (shards[r].last) load_mtp(shards[r], tp_);
   over_.clear();
   over_bufs_.clear();
   over_bufs_.shrink_to_fit();
@@ -156,7 +285,7 @@ Model::Model(const std::string& path, const std::vector<int>& devices) {
 
 void Model::load_shard(Shard& sh, int tp) {
   CK(cudaSetDevice(sh.dev));
-  const int r = sh.rank;
+  const int r = pp_ ? 0 : sh.rank;  // tensor-parallel slice (a pipeline stage keeps whole layers)
   const Hparams& hp = hp_;
   sh.kh = hp.ssm_k_heads / tp;
   sh.vh = hp.ssm_v_heads / tp;
@@ -199,12 +328,14 @@ void Model::load_shard(Shard& sh, int tp) {
     if (qmat_supported(t.type)) L.scratch_bytes = std::max(L.scratch_bytes, (size_t)t.nbytes);
   CK(cudaMalloc(&L.scratch, L.scratch_bytes));
 
+  // the token embedding: the first stage (target passes) and the last (MTP passes) read it
   if (tok_embd) sh.embd = tok_embd;
-  else { const GTensor& te = g_->tensor("token_embd.weight"); sh.embd = (const uint8_t*)L.dev_copy(te.data, te.nbytes); }
+  else if (sh.first || sh.last) { const GTensor& te = g_->tensor("token_embd.weight"); sh.embd = (const uint8_t*)L.dev_copy(te.data, te.nbytes); }
 
   const int E = hp.n_embd;
-  sh.layers.resize(hp.n_layer);
-  for (int il = 0; il < hp.n_layer; il++) {
+  sh.layers.resize(hp.n_layer);  // only [l0, l1) is loaded
+  if (!sh.last) sh.next_norm = L.f32("blk." + std::to_string(sh.l1) + ".attn_norm.weight", E);
+  for (int il = sh.l0; il < sh.l1; il++) {
     Layer& Ly = sh.layers[il];
     const std::string p = "blk." + std::to_string(il) + ".";
     Ly.attn = hp.is_attn(il);
@@ -232,8 +363,12 @@ void Model::load_shard(Shard& sh, int tp) {
       Ly.ssm_norm = L.f32(p + "ssm_norm.weight", D);
     }
   }
-  sh.output_norm = L.f32("output_norm.weight", E);
-  sh.output = L.q("output.weight", range(sh.vocab0, sh.vocab_n));
+  if (sh.last) {
+    sh.output_norm = L.f32("output_norm.weight", E);
+    sh.output = L.q("output.weight", range(sh.vocab0, sh.vocab_n));
+  } else {
+    sh.vocab_n = 0;  // pipeline stage without the output layer
+  }
   CK(cudaFree(L.scratch));
   CK(cudaStreamDestroy(L.s));
 }
@@ -242,7 +377,7 @@ void Model::load_shard(Shard& sh, int tp) {
 // layers of both cards, so the re-quantization on the CPU thread has the whole main load to finish.
 void Model::load_mtp(Shard& sh, int tp) {
   CK(cudaSetDevice(sh.dev));
-  const int r = sh.rank;
+  const int r = pp_ ? 0 : sh.rank;
   const Hparams& hp = hp_;
   const int E = hp.n_embd;
   const std::vector<int> q_rows = range(r * sh.qh * 2 * hp.head_dim, sh.qh * 2 * hp.head_dim);
@@ -289,10 +424,11 @@ void Model::set_draft_vocab(std::vector<int> ids) {
   // (the frequent ids are mostly low, which put almost all rows on card 0 when split by vocab half).
   std::vector<char> used(hp_.vocab, 0);
   for (int id : ids) used[id] = 1;
-  const int nsh = (int)shards.size();
+  // tensor parallel: the cards split the subset; pipeline split: the last card (it runs the MTP passes) holds all of it
+  const int nsh = pp_ ? 1 : (int)shards.size();
   int next_pad = 0;
-  for (int r = 0; r < nsh; r++) {
-    Shard& sh = shards[r];
+  for (int r0 = 0; r0 < (int)shards.size(); r0++) {
+    Shard& sh = shards[r0];
     CK(cudaSetDevice(sh.dev));
     if (sh.draft_n) {
       qmat_free(sh.draft_out);
@@ -300,7 +436,8 @@ void Model::set_draft_vocab(std::vector<int> ids) {
       sh.draft_ids = nullptr;
       sh.draft_n = 0;
     }
-    if (ids.empty()) continue;
+    if (ids.empty() || (pp_ && !sh.last)) continue;
+    const int r = pp_ ? 0 : r0;
     const size_t a = ids.size() * r / nsh, b = ids.size() * (r + 1) / nsh;
     std::vector<int> rows(ids.begin() + a, ids.begin() + b);
     while (rows.size() % 128) {  // pad with the lowest ids in no card's part
@@ -447,6 +584,64 @@ __global__ void k_finish(St* st) {
   pdl_wait();
   pdl_trigger(); st->counter += 1; }
 
+// ---- pipeline split: messages between the cards through mapped host memory (one block of 1024 threads).
+// A slot holds n floats (n a multiple of 4), then 8 ints at float offset kSlotInts: [0..3] tokens, [4] position,
+// [5] GDN plane. The flag of the slot holds the step counter of the message: *dstep + 1 (the cards launch the same
+// graphs, so their counters agree). Each slot is written at most once per graph and the host waits for every card
+// before the next graph, so one buffer per slot is enough.
+constexpr int kSlotInts = 4 * 5120;
+__device__ __forceinline__ unsigned long long gtimer() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__global__ void k_pp_send(const float* __restrict__ x, int n, const int* __restrict__ toks, const int* __restrict__ pos,
+                          const int* __restrict__ plane, float* slot, int* flag, const int* __restrict__ dstep) {
+  pdl_wait();
+  pdl_trigger();
+  for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) *(float4*)(slot + i) = *(const float4*)(x + i);
+  if (threadIdx.x == 0) {
+    int* ints = (int*)(slot + kSlotInts);
+    if (toks) for (int j = 0; j < 4; j++) ints[j] = toks[j];
+    ints[4] = *pos;
+    ints[5] = *plane;
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    *(volatile int*)flag = *dstep + 1;
+    __threadfence_system();
+  }
+}
+__global__ void k_pp_recv(float* __restrict__ x, int n, int* __restrict__ toks, int* __restrict__ pos, int* __restrict__ plane,
+                          const float* slot, const int* flag, const int* __restrict__ dstep, int* err) {
+  pdl_wait();
+  pdl_trigger();
+  __shared__ int ok;
+  if (threadIdx.x == 0) {
+    const int want = *dstep + 1;
+    const unsigned long long t0 = gtimer();
+    ok = 1;
+    while (*(volatile const int*)flag != want) {
+      if (gtimer() - t0 > 60000000000ull) { atomicAdd(err, 1); ok = 0; break; }  // 60 s: the other card is gone
+    }
+    __threadfence_system();
+  }
+  __syncthreads();
+  if (!ok) return;
+  for (int i = threadIdx.x * 4; i < n; i += blockDim.x * 4) {
+    float4 v;
+    asm volatile("ld.volatile.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(slot + i) : "memory");
+    *(float4*)(x + i) = v;
+  }
+  if (threadIdx.x == 0) {
+    volatile const int* ints = (volatile const int*)(slot + kSlotInts);
+    if (toks) for (int j = 0; j < 4; j++) toks[j] = ints[j];
+    *pos = ints[4];
+    *plane = ints[5];
+  }
+}
+
 }  // namespace
 
 template <class T> T* Decoder::alloc(Rank& r, size_t n) {
@@ -460,8 +655,8 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
   static_assert(sizeof(St) == sizeof(DState), "St must mirror DState");
   const Hparams& hp = m.hp();
   const int T = kMaxT;
-  r_.resize(m.tp());
-  for (int ri = 0; ri < m.tp(); ri++) {
+  r_.resize(m.n_cards());
+  for (int ri = 0; ri < m.n_cards(); ri++) {
     Rank& R = r_[ri];
     R.sh = &m.shards[ri];
     const Shard& sh = *R.sh;
@@ -470,7 +665,7 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
     CK(cudaStreamCreateWithFlags(&R.s2, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&R.ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&R.ev_join, cudaEventDisableTiming));
-    for (int il = 0; il < hp.n_layer; il++) {
+    for (int il = sh.l0; il < sh.l1; il++) {  // caches and states of this card's layers (local index order)
       if (hp.is_attn(il)) {
         R.kc.push_back(alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8)));
         R.vc.push_back(alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8)));
@@ -479,8 +674,10 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
         R.ssm_st.push_back(alloc<float>(R, (size_t)4 * sh.vh * hp.ssm_dim * hp.ssm_dim));
       }
     }
-    R.mkc = alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8));
-    R.mvc = alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8));
+    if (sh.last) {
+      R.mkc = alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8));
+      R.mvc = alloc<uint8_t>(R, kv_cache_bytes(sh.kvh, n_ctx, kv_q8));
+    }
     const int E = hp.n_embd;
     R.x = alloc<float>(R, T * E); R.h = alloc<float>(R, T * E); R.m_out = alloc<float>(R, T * E);
     R.hfin = alloc<float>(R, T * E); R.hrows = alloc<float>(R, T * E); R.mtp_h = alloc<float>(R, T * E);
@@ -495,7 +692,7 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
     R.qg = alloc<float>(R, T * 2 * sh.qh * hp.head_dim); R.k = alloc<float>(R, T * sh.kvh * hp.head_dim);
     R.v = alloc<float>(R, T * sh.kvh * hp.head_dim); R.qn = alloc<float>(R, T * sh.qh * hp.head_dim);
     R.fg = alloc<float>(R, T * sh.ff); R.fu = alloc<float>(R, T * sh.ff); R.act = alloc<float>(R, T * sh.ff);
-    R.logits = alloc<float>(R, (size_t)T * sh.vocab_n);
+    if (sh.vocab_n > 0) R.logits = alloc<float>(R, (size_t)T * sh.vocab_n);
     const int kmax = std::max({2 * E, sh.ff, sh.vh * hp.ssm_dim, sh.qh * hp.head_dim});
     R.xq = alloc<int8_t>(R, T * kmax); R.xd = alloc<float>(R, T * kmax / 32);
     R.dtok = alloc<int>(R, kMaxT);
@@ -524,6 +721,14 @@ Decoder::Decoder(const Model& m, int n_ctx, bool kv_q8) : m_(m), n_ctx_(n_ctx), 
     CK(cudaHostAlloc(&mb_.flags, sizeof(int) * 2 * 2 * 32, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(mb_.flags, 0, sizeof(int) * 2 * 2 * 32);
     mb_.err = ar_err_;
+  }
+  if (m.pp()) {
+    const int nc = m.n_cards();
+    CK(cudaHostAlloc(&pp_data_, sizeof(float) * (size_t)nc * kPpSlot, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc(&pp_flags_, sizeof(int) * (size_t)nc * 32, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc(&pp_err_, sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
+    memset(pp_flags_, 0, sizeof(int) * (size_t)nc * 32);
+    *pp_err_ = 0;
   }
   if (const char* e = getenv("Q27_PREFILL_BATCH")) pmb_ = std::max(16, atoi(e) / 16 * 16);
   prefill_alloc();
@@ -609,8 +814,19 @@ Decoder::~Decoder() {
   }
   for (void* p : {(void*)pex2_data_, (void*)pex2_flags_}) if (p) cudaFreeHost(p);
   for (void* p : {(void*)ar_data_, (void*)ar_flags_, (void*)ar_err_, (void*)mb_.vals, (void*)mb_.ids, (void*)mb_.flags,
-                  (void*)emit_host_, (void*)pex_data_, (void*)pex_flags_})
+                  (void*)emit_host_, (void*)pex_data_, (void*)pex_flags_, (void*)pp_data_, (void*)pp_flags_, (void*)pp_err_,
+                  (void*)pp_xfer_})
     if (p) cudaFreeHost(p);
+  for (size_t ri = 0; ri < ev_pp_.size(); ri++) { cudaSetDevice(r_[ri].sh->dev); cudaEventDestroy(ev_pp_[ri]); }
+  for (size_t c = 0; c < pp_xf_.size(); c++)
+    for (int k = 0; k < 2; k++) {
+      cudaFreeHost(pp_xf_[c][k]);
+      cudaSetDevice(r_[c].sh->dev);
+      cudaEventDestroy(ev_sent_[c][k]);
+      cudaSetDevice(r_[c + 1].sh->dev);
+      cudaEventDestroy(ev_recvd_[c][k]);
+    }
+  if (pp_stage_) cudaFreeHost(pp_stage_);
 }
 
 void Decoder::reset() {
@@ -628,6 +844,7 @@ void Decoder::reset() {
   }
   hpos_ = 0;
   rope_delta_ = 0;
+  pp_stale_ = false;
 }
 
 int Decoder::position() const { return hpos_; }
@@ -776,13 +993,17 @@ void Decoder::forward(int ri, int T, bool snaps, bool set_plane, int& ix, bool w
   const int E = hp.n_embd, D = hp.ssm_dim;
   const float eps = hp.eps;
   cudaStream_t s = R.s;
-  get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, R.dtok, T, R.x, E, s);
+  // the first card embeds the tokens; a later pipeline stage receives the residual stream (and the position and GDN
+  // plane of the pass) from the card before it
+  if (sh.first) get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, R.dtok, T, R.x, E, s);
+  else if (with_sums) pp_recv(ri, T);
   ef_first_ = true;
-  if (unfused() & 1) { rmsnorm(R.x, sh.layers[0].attn_norm, R.h, E, T, eps, s); quantize_q8_1(R.h, R.xq, R.xd, E, T, s); }
-  else rmsnorm_q8(R.x, sh.layers[0].attn_norm, R.h, R.xq, R.xd, E, T, eps, s);
+  const float* w0 = sh.layers[sh.l0].attn_norm;
+  if (unfused() & 1) { rmsnorm(R.x, w0, R.h, E, T, eps, s); quantize_q8_1(R.h, R.xq, R.xd, E, T, s); }
+  else rmsnorm_q8(R.x, w0, R.h, R.xq, R.xd, E, T, eps, s);
   mk(ri, "embed");
-  int ig = 0, ia = 0;
-  for (int il = 0; il < hp.n_layer; il++) {
+  int ig = 0, ia = 0;  // this card's GDN states / KV caches, in layer order
+  for (int il = sh.l0; il < sh.l1; il++) {
     const Layer& L = sh.layers[il];
     if (!L.attn) {
       const int C = sh.conv_channels(), H = sh.vh, KH = sh.kh;
@@ -818,13 +1039,20 @@ void Decoder::forward(int ri, int T, bool snaps, bool set_plane, int& ix, bool w
       ia++;
     }
     const bool last = il + 1 == hp.n_layer;
+    if (!last && il + 1 == sh.l1) {  // pipeline: the next layer is on the next card, which normalizes x again
+      ffn(ri, L, T, ix, with_sums, sh.next_norm, nullptr, nullptr);
+      continue;
+    }
     const Layer* N = last ? nullptr : &sh.layers[il + 1];
     ffn(ri, L, T, ix, with_sums, last ? sh.output_norm : N->attn_norm, last ? R.hfin : (N->attn ? nullptr : R.h),
         last ? &sh.output : (N->attn ? &N->wq : &N->qkv));
   }
+  if (!sh.last && with_sums) pp_send(ri, T);  // before set_plane: the next card reads the plane this pass read
   if (set_plane) set_int(R.dplane, T - 1, s);
-  qgemv(sh.output, R.xq, R.xd, R.logits, T, s);
-  mk(ri, "output");
+  if (sh.last) {
+    qgemv(sh.output, R.xq, R.xd, R.logits, T, s);
+    mk(ri, "output");
+  }
 }
 
 // MTP pass over T rows: tokens dtok at dpos, hidden inputs hrows. Writes mtp_h and (if logits) logits.
@@ -834,7 +1062,7 @@ void Decoder::mtp_forward(int ri, int T, bool logits, int& ix, bool with_sums) {
   const Hparams& hp = m_.hp();
   const int E = hp.n_embd;
   cudaStream_t s = R.s;
-  get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, R.dtok, T, R.x, E, s);
+  get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, R.dtok, T, R.x, E, s);
   ef_first_ = true;
   rmsnorm(R.x, sh.enorm, R.cat, E, T, hp.eps, s, 2 * E);           // cat[t][0:E]   = enorm(e)
   rmsnorm(R.hrows, sh.hnorm, R.cat + E, E, T, hp.eps, s, 2 * E);   // cat[t][E:2E]  = hnorm(h)
@@ -855,7 +1083,10 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
   const int E = m_.hp().n_embd;
   cudaStream_t s = R.s;
   St* st = (St*)R.st;
-  int* host_emit = ri == 0 ? emit_host_ : nullptr;
+  // Pipeline split: the last card drafts, samples and accepts; the other cards only run their layers of the target
+  // passes. Without it every card runs everything (both flags true).
+  const Shard& sh = *R.sh;
+  int* host_emit = ri == (m_.pp() ? (int)r_.size() - 1 : 0) ? emit_host_ : nullptr;
   int ix = 0;
   ph_ = "";
   mk(ri, "start");
@@ -882,6 +1113,7 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
       break;
     }
     case kM1: case kM4: {
+      if (!sh.last) break;
       const int T = kind == kM1 ? 1 : 4;
       upload_inputs(R);
       launch_k(k_rows, (E + 255) / 256, 256, 0, s, R.hrows, R.pend_h, R.hfin, T, E, nullptr);
@@ -889,6 +1121,7 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
       break;
     }
     case kFirst: {
+      if (!sh.last) break;
       candidates(ri, R.logits, 1, false, R.pc, ix, with_sums);
       sample_tokens(R.pc, 1, &st->s, sp_.seed, &st->counter, 200, s);
       launch_k(k_first, 1, 1, 0, s, st, R.dtok, R.dpos, host_emit);
@@ -899,6 +1132,13 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
     // each step after it has seen the tokens of the step before. Drafts and acceptance share the RNG counter of
     // the step with different salts (independent draws).
     case kStep: case kLook: {
+      if (!sh.last) {  // pipeline stage: the verify pass over this card's layers
+        if (sh.first && with_sums) pp_recv_in(ri);  // tokens, position and plane from the last card
+        ph_ = "V.";
+        forward(ri, 4, true, false, ix, with_sums);
+        ph_ = "";
+        break;
+      }
       if (kind == kStep) drafts();
       else {
         ph_ = "L.";
@@ -907,6 +1147,7 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
         mk(ri, "set");
       }
       launch_k(k_prep_verify, 1, 1, 0, s, st, R.dtok, R.dpos);
+      if (m_.pp() && !sh.first && with_sums) pp_send_in(ri);  // the verify inputs to card 0
       ph_ = "V.";
       forward(ri, 4, true, false, ix, with_sums);
       ph_ = "S.";
@@ -926,8 +1167,49 @@ void Decoder::enqueue(int ri, Kind kind, bool with_sums) {
     default: break;
   }
   if (ix > kNex) throw std::runtime_error("too many exchanges in one graph");
-  if (m_.tp() == 2 && with_sums) inc_counter(R.dstep, s);
+  if ((m_.tp() == 2 || m_.pp()) && with_sums) inc_counter(R.dstep, s);
   CK(cudaGetLastError());
+}
+
+// ---- pipeline split messages (see k_pp_send). Channel c < n-1: card c -> c+1; channel n-1: last card -> card 0.
+void Decoder::pp_send(int ri, int T) {
+  Rank& R = r_[ri];
+  launch_k(k_pp_send, 1, 1024, 0, R.s, (const float*)R.x, T * m_.hp().n_embd, (const int*)nullptr, (const int*)R.dpos,
+           (const int*)R.dplane, pp_data_ + (size_t)ri * kPpSlot, pp_flags_ + ri * 32, (const int*)R.dstep);
+}
+void Decoder::pp_recv(int ri, int T) {
+  Rank& R = r_[ri];
+  launch_k(k_pp_recv, 1, 1024, 0, R.s, R.x, T * m_.hp().n_embd, (int*)nullptr, R.dpos, R.dplane,
+           (const float*)(pp_data_ + (size_t)(ri - 1) * kPpSlot), (const int*)(pp_flags_ + (ri - 1) * 32), (const int*)R.dstep, pp_err_);
+}
+void Decoder::pp_send_in(int ri) {
+  Rank& R = r_[ri];
+  const int c = (int)r_.size() - 1;
+  launch_k(k_pp_send, 1, 1024, 0, R.s, (const float*)nullptr, 0, (const int*)R.dtok, (const int*)R.dpos, (const int*)R.dplane,
+           pp_data_ + (size_t)c * kPpSlot, pp_flags_ + c * 32, (const int*)R.dstep);
+}
+void Decoder::pp_recv_in(int ri) {
+  Rank& R = r_[ri];
+  const int c = (int)r_.size() - 1;
+  launch_k(k_pp_recv, 1, 1024, 0, R.s, (float*)nullptr, 0, R.dtok, R.dpos, R.dplane, (const float*)(pp_data_ + (size_t)c * kPpSlot),
+           (const int*)(pp_flags_ + c * 32), (const int*)R.dstep, pp_err_);
+}
+
+// After speculative steps the non-last cards still hold the GDN plane of the last verify they ran (the last card
+// accepted afterwards): copy the last card's plane to them before anything else reads it.
+void Decoder::pp_sync_planes() {
+  if (!m_.pp() || !pp_stale_) return;
+  pp_stale_ = false;
+  Rank& L = r_.back();
+  CK(cudaSetDevice(L.sh->dev));
+  int plane = 0;
+  CK(cudaStreamSynchronize(L.s));
+  CK(cudaMemcpy(&plane, L.dplane, sizeof(int), cudaMemcpyDeviceToHost));
+  for (size_t ri = 0; ri + 1 < r_.size(); ri++) {
+    CK(cudaSetDevice(r_[ri].sh->dev));
+    set_int(r_[ri].dplane, plane, r_[ri].s);
+    CK(cudaStreamSynchronize(r_[ri].s));
+  }
 }
 
 void Decoder::warmup() {
@@ -946,7 +1228,8 @@ void Decoder::warmup() {
   {
     std::vector<int> toks(32, 0);
     hpos_ = 0;
-    prefill_batch(toks.data(), 32, true, false, false);
+    if (m_.pp()) prefill_batch_pp(toks.data(), 32, true, false, false);
+    else prefill_batch(toks.data(), 32, true, false, false);
     hpos_ = 0;
   }
   reset();
@@ -1005,6 +1288,7 @@ void Decoder::run(Kind k) {
     gp.have_last = true;
   }
   if (ar_err_ && *ar_err_) throw std::runtime_error("cross-card exchange timed out");
+  if (pp_err_ && *pp_err_) throw std::runtime_error("pipeline exchange between the cards timed out");
   if (prof::on() && (k == kStep || k == kLook))
     for (auto& R : r_) { CK(cudaSetDevice(R.sh->dev)); prof::collect(R.prof_a[k], R.prof_b[k]); }
 }
@@ -1033,6 +1317,7 @@ void Decoder::step(const int* tokens, int T, int pos) {
   if (T != 1 && T != 4) throw std::runtime_error("step: T must be 1 or 4");
   if (pos + T > n_ctx_) throw std::runtime_error("context full");
   if (!warm_) warmup();
+  pp_sync_planes();
   for (auto& R : r_) {
     for (int i = 0; i < kMaxT; i++) R.hin[i] = i < T ? tokens[i] : 0;
     R.hin[kMaxT] = pos;
@@ -1042,6 +1327,7 @@ void Decoder::step(const int* tokens, int T, int pos) {
 
 void Decoder::logits_to_host(float* out, int t) {
   for (auto& R : r_) {
+    if (R.sh->vocab_n == 0) continue;  // pipeline stage without the output layer
     CK(cudaSetDevice(R.sh->dev));
     CK(cudaMemcpy(out + R.sh->vocab0, R.logits + (size_t)t * R.sh->vocab_n, sizeof(float) * R.sh->vocab_n,
                   cudaMemcpyDeviceToHost));
@@ -1053,6 +1339,7 @@ void Decoder::feed(const int* tokens, int n) {
   last_n_ = 0;
   if (hpos_ + n + 2 * kMaxT > n_ctx_) throw std::runtime_error("context full");
   if (!warm_) warmup();
+  pp_sync_planes();
   // Target pass, then the MTP pass over the same tokens (each MTP row pairs token p with the target
   // hidden of p-1). The last passes have one token, so the logits row 0 belongs to the last token.
   int p = 0;
@@ -1111,37 +1398,44 @@ bool Decoder::kv_q8_from_env() {
   throw std::runtime_error("Q27_KV=" + std::string(e) + ": use q8_0 (default) or f16");
 }
 
-size_t Decoder::kv_bytes_per_token(const Model& m, bool kv_q8) {
+size_t Decoder::kv_bytes_per_token_card(const Model& m, int card, bool kv_q8) {
   const Hparams& hp = m.hp();
+  const Shard& sh = m.shards[card];
   int n_attn = 0;
-  for (int il = 0; il < hp.n_layer; il++) n_attn += hp.is_attn(il);
-  return (size_t)(n_attn + 1) * 2 * kv_cache_bytes(m.shards[0].kvh, 1, kv_q8);
+  for (int il = sh.l0; il < sh.l1; il++) n_attn += hp.is_attn(il);
+  return (size_t)(n_attn + (sh.last ? 1 : 0)) * 2 * kv_cache_bytes(sh.kvh, 1, kv_q8);
 }
 
-size_t Decoder::fixed_bytes(const Model& m) {
+size_t Decoder::kv_bytes_per_token(const Model& m, bool kv_q8) {
+  size_t b = 0;
+  for (int c = 0; c < m.n_cards(); c++) b = std::max(b, kv_bytes_per_token_card(m, c, kv_q8));
+  return b;
+}
+
+size_t Decoder::fixed_bytes(const Model& m, int card) {
   const Hparams& hp = m.hp();
-  const Shard& sh = m.shards[0];
+  const Shard& sh = m.shards[card];
   int n_gdn = 0;
-  for (int il = 0; il < hp.n_layer; il++) n_gdn += !hp.is_attn(il);
+  for (int il = sh.l0; il < sh.l1; il++) n_gdn += !hp.is_attn(il);
   const size_t states = (size_t)n_gdn * 4 * ((size_t)sh.conv_channels() * (hp.conv_k - 1) + (size_t)sh.vh * hp.ssm_dim * hp.ssm_dim) * 4;
   return states + ((size_t)96 << 20);  // + activations, logits, workspaces, graphs
 }
 
 int Decoder::fit_ctx(const Model& m, const std::vector<size_t>& reserve, bool kv_q8) {
-  const size_t per_tok = kv_bytes_per_token(m, kv_q8), fixed = fixed_bytes(m);
   long long best = m.hp().ctx_train;
-  for (int r = 0; r < m.tp(); r++) {
+  for (int r = 0; r < m.n_cards(); r++) {
+    const size_t per_tok = kv_bytes_per_token_card(m, r, kv_q8), fixed = fixed_bytes(m, r);
     CK(cudaSetDevice(m.shards[r].dev));
     size_t free_b, total_b;
     CK(cudaMemGetInfo(&free_b, &total_b));
     const long long avail = (long long)free_b - (long long)fixed - (long long)(r < (int)reserve.size() ? reserve[r] : 0);
-    best = std::min(best, avail / (long long)per_tok);
+    if (per_tok > 0) best = std::min(best, avail / (long long)per_tok);
   }
   return (int)std::max(0LL, best / 256 * 256);
 }
 
 void Decoder::draft_info(float* top1, float* pdraw) {
-  Rank& R = r_[0];
+  Rank& R = m_.pp() ? r_.back() : r_[0];
   CK(cudaSetDevice(R.sh->dev));
   CandRow q[kDrafts];
   DState st;
@@ -1162,6 +1456,7 @@ int Decoder::spec_step(int* out, const int* look) {
       for (int j = 0; j < kDrafts; j++) R.hlook[j] = look[j] >= 0 && look[j] < V ? look[j] : 0;
   }
   run(look ? kLook : kStep);
+  if (m_.pp()) pp_stale_ = true;
   const int n = emit_host_[0];
   for (int i = 0; i < n; i++) out[i] = emit_host_[1 + i];
   hpos_ += n;
@@ -1182,8 +1477,12 @@ void Decoder::prefill_alloc() {
     CK(cudaSetDevice(sh.dev));
     P.tok = alloc<int>(R, MB);
     CK(cudaHostAlloc(&P.htok, (MB + 4) * sizeof(int), cudaHostAllocDefault));
-    P.x = alloc<float>(R, (size_t)MB * E); P.h = alloc<float>(R, (size_t)MB * E); P.hfin = alloc<float>(R, (size_t)MB * E);
-    P.m_out = alloc<float>(R, (size_t)MB * E); P.hrows = alloc<float>(R, (size_t)MB * E);
+    P.x = alloc<float>(R, (size_t)MB * E); P.h = alloc<float>(R, (size_t)MB * E);
+    P.m_out = alloc<float>(R, (size_t)MB * E);
+    if (sh.last) {  // final hidden rows and the MTP pass: the last card only (every card without a pipeline split)
+      P.hfin = alloc<float>(R, (size_t)MB * E); P.hrows = alloc<float>(R, (size_t)MB * E);
+      P.cat = alloc<float>(R, (size_t)MB * 2 * E);
+    }
     P.qkv = alloc<float>(R, (size_t)MB * sh.conv_channels()); P.z = alloc<float>(R, (size_t)MB * sh.vh * hp.ssm_dim);
     P.ab = alloc<float>(R, (size_t)2 * MB * sh.vh); P.g = alloc<float>(R, (size_t)MB * sh.vh); P.beta = alloc<float>(R, (size_t)MB * sh.vh);
     P.conv = alloc<float>(R, (size_t)MB * sh.conv_channels());
@@ -1192,10 +1491,32 @@ void Decoder::prefill_alloc() {
     P.qg = alloc<float>(R, (size_t)MB * 2 * sh.qh * hp.head_dim);
     P.k = alloc<float>(R, (size_t)MB * sh.kvh * hp.head_dim); P.v = alloc<float>(R, (size_t)MB * sh.kvh * hp.head_dim);
     P.qn = alloc<float>(R, (size_t)MB * sh.qh * hp.head_dim);
-    P.cat = alloc<float>(R, (size_t)MB * 2 * E);
     const int kmax = std::max({2 * E, sh.ff, sh.vh * hp.ssm_dim, sh.qh * hp.head_dim});
     P.xq = alloc<int8_t>(R, (size_t)MB * kmax); P.xd = alloc<float>(R, (size_t)MB * kmax / 32);
     P.xs = alloc<float>(R, (size_t)MB * kmax / 16);
+  }
+  if (m_.pp()) {  // the batch's residual stream between the cards
+    CK(cudaHostAlloc(&pp_xfer_, sizeof(float) * (size_t)MB * E, cudaHostAllocPortable));
+    for (auto& R : r_) {
+      CK(cudaSetDevice(R.sh->dev));
+      cudaEvent_t e;
+      CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+      ev_pp_.push_back(e);
+    }
+    // pipelined prompt reading: two buffers per boundary; ev_sent_ lives on the sending card, ev_recvd_ on the
+    // receiving one (an event is recorded on a stream of the device it was created on)
+    const int nb = (int)r_.size() - 1;
+    pp_xf_.resize(nb);
+    ev_sent_.resize(nb);
+    ev_recvd_.resize(nb);
+    for (int c = 0; c < nb; c++)
+      for (int k = 0; k < 2; k++) {
+        CK(cudaHostAlloc(&pp_xf_[c][k], sizeof(float) * (size_t)MB * E, cudaHostAllocPortable));
+        CK(cudaSetDevice(r_[c].sh->dev));
+        CK(cudaEventCreateWithFlags(&ev_sent_[c][k], cudaEventDisableTiming));
+        CK(cudaSetDevice(r_[c + 1].sh->dev));
+        CK(cudaEventCreateWithFlags(&ev_recvd_[c][k], cudaEventDisableTiming));
+      }
   }
   if (m_.tp() == 2) {
     CK(cudaHostAlloc(&pex_data_, sizeof(__nv_bfloat16) * 2 * 2 * (size_t)MB * E, cudaHostAllocMapped | cudaHostAllocPortable));
@@ -1265,6 +1586,7 @@ void Decoder::pf_layer(int ri, int il, int M, int& ig, int& ia, bool exchange) {
   swiglu_q8(P.fg, P.fu, P.xq, P.xd, M * sh.ff, s, P.xs);
   qgemm(L.ffn_down, P.xq, P.xd, P.xs, P.m_out, M, s);
   const bool last = il + 1 == hp.n_layer;
+  if (!last && il + 1 == sh.l1) { pf_sum(ri, M, exchange, sh.next_norm, nullptr); return; }  // next layer: next card
   const Layer* N = last ? nullptr : &sh.layers[il + 1];
   pf_sum(ri, M, exchange, last ? sh.output_norm : N->attn_norm, last ? P.hfin : (N->attn ? nullptr : P.h));
 }
@@ -1281,7 +1603,7 @@ void Decoder::pf_mtp(int ri, int M, bool exchange) {
   CK(cudaMemcpyAsync(P.hrows, R.pend_h, sizeof(float) * E, cudaMemcpyDeviceToDevice, s));
   if (M > 1) CK(cudaMemcpyAsync(P.hrows + E, P.hfin, sizeof(float) * (size_t)(M - 1) * E, cudaMemcpyDeviceToDevice, s));
   CK(cudaMemcpyAsync(R.pend_h, P.hfin + (size_t)(M - 1) * E, sizeof(float) * E, cudaMemcpyDeviceToDevice, s));
-  get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, s, img_.empty() ? nullptr : img_[ri]);
+  get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, s, img_.empty() ? nullptr : img_[ri]);
   rmsnorm(P.x, sh.enorm, P.cat, E, M, eps, s, 2 * E);
   rmsnorm(P.hrows, sh.hnorm, P.cat + E, E, M, eps, s, 2 * E);
   quantize_q8_1(P.cat, P.xq, P.xd, 2 * E, M, s, P.xs);
@@ -1318,7 +1640,7 @@ void Decoder::prefill_batch(const int* tokens, int M, bool last, bool all_logits
     CK(cudaMemcpyAsync(P.tok, P.htok, sizeof(int) * M, cudaMemcpyHostToDevice, R.s));
     CK(cudaMemcpyAsync(R.dpos, P.htok + M, sizeof(int), cudaMemcpyHostToDevice, R.s));
     upload_rope(ri, M);
-    get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
+    get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
     rmsnorm_q8(P.x, R.sh->layers[0].attn_norm, P.h, P.xq, P.xd, E, M, hp.eps, R.s, P.xs);
   }
   // Layer by layer on both cards, so the cross-card sums of one layer are queued on both before the next.
@@ -1351,6 +1673,153 @@ void Decoder::prefill_batch(const int* tokens, int M, bool last, bool all_logits
   hpos_ += M;
 }
 
+// Pipeline split: one batch card by card. Card c runs its layers over the M rows; its residual rows go to card c+1
+// through pp_xfer_ (device -> host on card c's stream, then host -> device on card c+1's stream after an event). The
+// last card computes the logits and the MTP pass. (Cards work one after the other on a batch; the next batch starts
+// when the last card is done.)
+void Decoder::prefill_batch_pp(const int* tokens, int M, bool last, bool all_logits, bool exchange) {
+  const Hparams& hp = m_.hp();
+  const int E = hp.n_embd;
+  const int nr = (int)r_.size();
+  (void)exchange;
+  for (int ri = 0; ri < nr; ri++) {
+    Rank& R = r_[ri];
+    PRank& P = pr_[ri];
+    const Shard& sh = *R.sh;
+    CK(cudaSetDevice(sh.dev));
+    memcpy(P.htok, tokens, sizeof(int) * M);
+    P.htok[M] = hpos_;
+    CK(cudaMemcpyAsync(P.tok, P.htok, sizeof(int) * M, cudaMemcpyHostToDevice, R.s));
+    CK(cudaMemcpyAsync(R.dpos, P.htok + M, sizeof(int), cudaMemcpyHostToDevice, R.s));
+    upload_rope(ri, M);
+    if (sh.first) {
+      get_rows((uint32_t)m_.tok_embd_type, sh.embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
+    } else {
+      CK(cudaStreamWaitEvent(R.s, ev_pp_[ri - 1], 0));
+      CK(cudaMemcpyAsync(P.x, pp_xfer_, sizeof(float) * (size_t)M * E, cudaMemcpyHostToDevice, R.s));
+    }
+    rmsnorm_q8(P.x, sh.layers[sh.l0].attn_norm, P.h, P.xq, P.xd, E, M, hp.eps, R.s, P.xs);
+    int ig = 0, ia = 0;
+    for (int il = sh.l0; il < sh.l1; il++) {
+      pf_layer(ri, il, M, ig, ia, false);
+      cudaStreamQuery(R.s);
+    }
+    gdn_flip_plane(R.dplane, R.s);
+    if (!sh.last) {
+      CK(cudaMemcpyAsync(pp_xfer_, P.x, sizeof(float) * (size_t)M * E, cudaMemcpyDeviceToHost, R.s));
+      CK(cudaEventRecord(ev_pp_[ri], R.s));
+      cudaStreamQuery(R.s);
+      continue;
+    }
+    if (last) qgemv(sh.output, P.xq + (size_t)(M - 1) * E, P.xd + (size_t)(M - 1) * (E / 32), R.logits, 1, R.s);
+    if (all_logits) {
+      if (!P.plog) {
+        CK(cudaMalloc(&P.plog, sizeof(float) * (size_t)pmb_ * sh.vocab_n));
+        R.allocs.push_back(P.plog);
+      }
+      qgemm(sh.output, P.xq, P.xd, P.xs, P.plog, M, R.s);
+    }
+    pf_mtp(ri, M, false);
+    cudaStreamQuery(R.s);
+  }
+  for (auto& R : r_) { CK(cudaSetDevice(R.sh->dev)); CK(cudaStreamSynchronize(R.s)); }
+  hpos_ += M;
+}
+
+// Pipelined prompt reading for the layer split: one host thread per card enqueues that card's part of every batch.
+// Card c waits (host: the producer has recorded the event; device: cudaStreamWaitEvent) for batch b's rows of card c-1,
+// so card c reads batch b while card c-1 already reads batch b+1. Two buffers per boundary (batch parity); the sender
+// reuses one only after the receiver recorded that it copied it. All inputs of the call (tokens, batch positions,
+// IMRoPE rows) sit in one pinned buffer, so no staging is overwritten while a card is behind.
+void Decoder::prefill_pp(const int* tokens, int n, const int* rope3) {
+  const Hparams& hp = m_.hp();
+  const int E = hp.n_embd, nr = (int)r_.size(), MB = pmb_;
+  const int nb = (n + MB - 1) / MB;
+  const size_t need = (size_t)n + nb + (rope3 ? 3 * (size_t)n : 0);
+  if (need > pp_stage_n_) {
+    if (pp_stage_) CK(cudaFreeHost(pp_stage_));
+    pp_stage_n_ = std::max(need, (size_t)1 << 20);
+    CK(cudaHostAlloc(&pp_stage_, sizeof(int) * pp_stage_n_, cudaHostAllocPortable));
+  }
+  int* s_tok = pp_stage_;
+  int* s_pos = pp_stage_ + n;
+  int* s_rope = s_pos + nb;
+  memcpy(s_tok, tokens, sizeof(int) * n);
+  for (int b = 0; b < nb; b++) s_pos[b] = hpos_ + b * MB;
+  if (rope3) memcpy(s_rope, rope3, sizeof(int) * 3 * (size_t)n);
+  batch_rope_ = rope3;  // rope_dev() only tests it for null
+  for (int ri = 0; ri < nr; ri++)
+    if (rope3 && !pr_[ri].rope) { CK(cudaSetDevice(r_[ri].sh->dev)); pr_[ri].rope = alloc<int>(r_[ri], (size_t)3 * pmb_); }
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<int> sent(nr, -1), recvd(nr, -1);  // per boundary: last batch whose event was recorded
+  bool failed = false;
+  std::string err;
+  auto wait_for = [&](const std::vector<int>& v, int c, int b) {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return failed || v[c] >= b; });
+    if (failed) throw std::runtime_error("prefill: another card failed");
+  };
+  auto mark = [&](std::vector<int>& v, int c, int b) {
+    { std::lock_guard<std::mutex> lk(mu); v[c] = b; }
+    cv.notify_all();
+  };
+  auto worker = [&](int ri) {
+    try {
+      Rank& R = r_[ri];
+      PRank& P = pr_[ri];
+      const Shard& sh = *R.sh;
+      CK(cudaSetDevice(sh.dev));
+      for (int b = 0; b < nb; b++) {
+        const int r0 = b * MB, M = std::min(MB, n - r0), k = b & 1;
+        CK(cudaMemcpyAsync(P.tok, s_tok + r0, sizeof(int) * M, cudaMemcpyHostToDevice, R.s));
+        CK(cudaMemcpyAsync(R.dpos, s_pos + b, sizeof(int), cudaMemcpyHostToDevice, R.s));
+        if (rope3) CK(cudaMemcpyAsync(P.rope, s_rope + 3 * (size_t)r0, sizeof(int) * 3 * M, cudaMemcpyHostToDevice, R.s));
+        if (sh.first) {
+          get_rows((uint32_t)m_.tok_embd_type, sh.embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
+        } else {
+          wait_for(sent, ri - 1, b);
+          CK(cudaStreamWaitEvent(R.s, ev_sent_[ri - 1][k], 0));
+          CK(cudaMemcpyAsync(P.x, pp_xf_[ri - 1][k], sizeof(float) * (size_t)M * E, cudaMemcpyHostToDevice, R.s));
+          CK(cudaEventRecord(ev_recvd_[ri - 1][k], R.s));
+          mark(recvd, ri - 1, b);
+        }
+        rmsnorm_q8(P.x, sh.layers[sh.l0].attn_norm, P.h, P.xq, P.xd, E, M, hp.eps, R.s, P.xs);
+        int ig = 0, ia = 0;
+        for (int il = sh.l0; il < sh.l1; il++) {
+          pf_layer(ri, il, M, ig, ia, false);
+          cudaStreamQuery(R.s);
+        }
+        gdn_flip_plane(R.dplane, R.s);
+        if (!sh.last) {
+          if (b >= 2) {  // the buffer of batch b-2: the next card must have copied it
+            wait_for(recvd, ri, b - 2);
+            CK(cudaStreamWaitEvent(R.s, ev_recvd_[ri][k], 0));
+          }
+          CK(cudaMemcpyAsync(pp_xf_[ri][k], P.x, sizeof(float) * (size_t)M * E, cudaMemcpyDeviceToHost, R.s));
+          CK(cudaEventRecord(ev_sent_[ri][k], R.s));
+          mark(sent, ri, b);
+        } else {
+          if (b == nb - 1) qgemv(sh.output, P.xq + (size_t)(M - 1) * E, P.xd + (size_t)(M - 1) * (E / 32), R.logits, 1, R.s);
+          pf_mtp(ri, M, false);
+        }
+        cudaStreamQuery(R.s);
+      }
+      CK(cudaStreamSynchronize(R.s));
+    } catch (const std::exception& e) {
+      { std::lock_guard<std::mutex> lk(mu); if (!failed) err = e.what(); failed = true; }
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> th;
+  for (int ri = 0; ri < nr; ri++) th.emplace_back(worker, ri);
+  for (auto& t : th) t.join();
+  batch_rope_ = nullptr;
+  if (failed) throw std::runtime_error("prefill (layer split): " + err);
+  hpos_ += n;
+}
+
 void Decoder::prefill(const int* tokens, int n, const int* rope3) {
   if (n < 1) return;
   last_n_ = 0;
@@ -1360,12 +1829,17 @@ void Decoder::prefill(const int* tokens, int n, const int* rope3) {
   if (n < kPrefillMin && !rope3 && !img_rows) { feed(tokens, n); return; }
   if (hpos_ + n + 2 * kMaxT > n_ctx_) throw std::runtime_error("context full");
   if (!warm_) warmup();
+  pp_sync_planes();
+  // layer split: pipelined over the cards (Q27_PP_PIPE=0: one batch at a time through all cards)
+  static const bool pipe = [] { const char* e = getenv("Q27_PP_PIPE"); return !(e && e[0] == '0'); }();
+  if (m_.pp() && pipe && r_.size() > 1) { last_n_ = 0; prefill_pp(tokens, n, rope3); return; }
   static const bool ov = [] { const char* e = getenv("Q27_PF_OVERLAP"); return !(e && e[0] == '0'); }();
   int done = 0;
   while (done < n) {
     const int M = std::min(pmb_, n - done);
     batch_rope_ = rope3 ? rope3 + 3 * (size_t)done : nullptr;
-    if (ov && M >= 64) prefill_batch_ov(tokens + done, M, done + M == n, false);
+    if (m_.pp()) prefill_batch_pp(tokens + done, M, done + M == n, false, true);
+    else if (ov && M >= 64) prefill_batch_ov(tokens + done, M, done + M == n, false);
     else prefill_batch(tokens + done, M, done + M == n, false, true);
     done += M;
   }
@@ -1419,14 +1893,17 @@ void Decoder::prefill_logits(const int* tokens, int M) {
   if (M < 1 || M > pmb_) throw std::runtime_error("prefill_logits: bad M");
   if (hpos_ + M + 2 * kMaxT > n_ctx_) throw std::runtime_error("context full");
   if (!warm_) warmup();
+  pp_sync_planes();
   static const bool ov = [] { const char* e = getenv("Q27_PF_OVERLAP"); return !(e && e[0] == '0'); }();
-  if (ov && M >= 64) prefill_batch_ov(tokens, M, true, true);
+  if (m_.pp()) prefill_batch_pp(tokens, M, true, true, true);
+  else if (ov && M >= 64) prefill_batch_ov(tokens, M, true, true);
   else prefill_batch(tokens, M, true, true, true);
 }
 
 void Decoder::prefill_logits_to_host(float* out, int t) {
   for (int ri = 0; ri < (int)r_.size(); ri++) {
     Rank& R = r_[ri];
+    if (R.sh->vocab_n == 0) continue;
     CK(cudaSetDevice(R.sh->dev));
     CK(cudaMemcpy(out + R.sh->vocab0, pr_[ri].plog + (size_t)t * R.sh->vocab_n, sizeof(float) * R.sh->vocab_n,
                   cudaMemcpyDeviceToHost));
@@ -1469,6 +1946,7 @@ void Decoder::pf2_alloc() {
   gdn_idx_.assign(hp.n_layer, -1);
   attn_idx_.assign(hp.n_layer, -1);
   for (int il = 0, ig = 0, ia = 0; il < hp.n_layer; il++) (hp.is_attn(il) ? attn_idx_[il] = ia++ : gdn_idx_[il] = ig++);
+  if (m_.pp()) return;  // the overlapped prompt reading is for the tensor-parallel split only
   for (int ri = 0; ri < (int)r_.size(); ri++) {
     Rank& R = r_[ri];
     PRank& P = pr_[ri];
@@ -1582,7 +2060,7 @@ void Decoder::pf2_part(int ri, int p, const PfHalf& hv) {
     }
     float* x = P.x + r0 * E;
     float* cat = P.cat + r0 * 2 * E;
-    get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, P.tok + r0, Mh, x, E, s, img_.empty() ? nullptr : img_[ri]);
+    get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, P.tok + r0, Mh, x, E, s, img_.empty() ? nullptr : img_[ri]);
     rmsnorm(x, sh.enorm, cat, E, Mh, eps, s, 2 * E);
     rmsnorm(hrows, sh.hnorm, cat + E, E, Mh, eps, s, 2 * E);
     quantize_q8_1(cat, xq, xd, 2 * E, Mh, s, xs);
@@ -1689,7 +2167,7 @@ void Decoder::prefill_batch_ov(const int* tokens, int M, bool last, bool all_log
     upload_rope(ri, M);
     ph_ = "P.";
     if (prof::on()) { prof::eager(true); mk(ri, "start"); }
-    get_rows_iq2_s(R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
+    get_rows((uint32_t)m_.tok_embd_type, R.sh->embd, m_.tok_embd_row_bytes, P.tok, M, P.x, E, R.s, img_.empty() ? nullptr : img_[ri]);
     for (int h = 0; h < 2; h++)
       rmsnorm_q8(P.x + (size_t)hv[ri][h].r0 * E, sh.layers[0].attn_norm, P.h + (size_t)hv[ri][h].r0 * E, hv[ri][h].xq, hv[ri][h].xd, E,
                  hv[ri][h].Mh, hp.eps, R.s, hv[ri][h].xs);
@@ -1751,15 +2229,21 @@ __global__ void copy_plane_kernel(const float* __restrict__ planes, const int* _
 }  // namespace
 
 // Layout of a saved state (per card): for each GDN layer conv state then SSM state, then the MTP input hidden.
+// The largest over the cards (a pipeline split gives the cards different numbers of GDN layers).
 size_t Decoder::state_bytes() const {
   const Hparams& hp = m_.hp();
-  const Shard& sh = *r_[0].sh;
-  const size_t per_layer = (size_t)sh.conv_channels() * (hp.conv_k - 1) + (size_t)sh.vh * hp.ssm_dim * hp.ssm_dim;
-  return (r_[0].conv_st.size() * per_layer + hp.n_embd) * sizeof(float);
+  size_t b = 0;
+  for (const Rank& R : r_) {
+    const Shard& sh = *R.sh;
+    const size_t per_layer = (size_t)sh.conv_channels() * (hp.conv_k - 1) + (size_t)sh.vh * hp.ssm_dim * hp.ssm_dim;
+    b = std::max(b, (R.conv_st.size() * per_layer + hp.n_embd) * sizeof(float));
+  }
+  return b;
 }
 
 void Decoder::state_save(const std::vector<uint8_t*>& host) {
   if (host.size() != r_.size()) throw std::runtime_error("state_save: one buffer per card");
+  pp_sync_planes();
   const Hparams& hp = m_.hp();
   const size_t sb = state_bytes();
   for (int ri = 0; ri < (int)r_.size(); ri++) {
@@ -1816,6 +2300,7 @@ void Decoder::state_load(const std::vector<uint8_t*>& host, int pos) {
   for (auto& R : r_) { CK(cudaSetDevice(R.sh->dev)); CK(cudaStreamSynchronize(R.s)); }
   hpos_ = pos;
   last_n_ = 0;
+  pp_stale_ = false;  // every card reads plane 0 now
 }
 
 void Decoder::keep_from_last_step(int k) {
@@ -1832,6 +2317,7 @@ void Decoder::keep_from_last_step(int k) {
   }
   hpos_ -= last_n_ - k;
   last_n_ = k;
+  pp_stale_ = false;  // the plane was set on every card
 }
 
 // Host layout per card: for each cache (K and V of each attention layer, then MTP K and V) the int8 or f16 values
@@ -1842,8 +2328,10 @@ void Decoder::kv_copy(int ri, uint8_t* host, int p0, int p1, bool to_host) {
   const size_t row = kv_q8_ ? 256 : 512;
   std::vector<void*> caches;
   for (size_t ia = 0; ia < R.kc.size(); ia++) { caches.push_back(R.kc[ia]); caches.push_back(R.vc[ia]); }
-  caches.push_back(R.mkc);
-  caches.push_back(R.mvc);
+  if (R.mkc) {  // the MTP layer's cache: on the last card of a pipeline split
+    caches.push_back(R.mkc);
+    caches.push_back(R.mvc);
+  }
   uint8_t* h = host;
   auto copy = [&](uint8_t* dev, size_t rb) {  // rows [p0, p1) of every head; dev = start of head 0, row bytes rb
     uint8_t* d = dev + (size_t)p0 * rb;

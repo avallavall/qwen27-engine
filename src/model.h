@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <future>
 #include <memory>
 #include <string>
@@ -51,8 +52,15 @@ struct Layer {
 // read them, attention KV heads [2r, 2r+2) with their 12 query heads, FFN rows [8704r, 8704r+8704),
 // and vocab rows [124160r, 124160r+124160) of the output layer. Row-parallel matrices (ssm_out,
 // attn_output, ffn_down) keep the matching column blocks.
+//
+// Pipeline split (layer split, Model::pp()): card r keeps whole layers [l0, l1) with all heads (tp = 1 slices). The first
+// card reads the token embedding; the last card keeps the output layer, the MTP block, the draft head and does the
+// sampling. Between cards only the residual stream (T x 5120 floats) moves, through mapped host memory.
 struct Shard {
   int dev = 0, rank = 0;
+  int l0 = 0, l1 = 0;                  // layers on this card: [l0, l1)
+  bool first = true, last = true;      // pipeline stage flags (both true without a pipeline split)
+  float* next_norm = nullptr;          // pipeline: attn_norm of layer l1 (the next card's first layer), for the last sum
   int kh = 16, vh = 48;    // GDN K / V heads
   int qh = 24, kvh = 4;    // attention q / kv heads
   int ff = 17408;
@@ -80,10 +88,25 @@ struct Shard {
 
 class Model {
  public:
-  Model(const std::string& path, const std::vector<int>& devices);
+  // devices: the cards. pp_layers empty: tensor parallel over 1 or 2 cards. pp_layers = layers per card (sum 64, one
+  // entry per device): pipeline split, any number of cards.
+  Model(const std::string& path, const std::vector<int>& devices, const std::vector<int>& pp_layers = {});
   ~Model();
   const Hparams& hp() const { return hp_; }
-  int tp() const { return (int)shards.size(); }
+  int tp() const { return tp_; }                     // tensor-parallel degree: 1 or 2 (1 with a pipeline split)
+  bool pp() const { return pp_; }                    // pipeline split over the cards
+  int n_cards() const { return (int)shards.size(); }
+  // Layers per card for a pipeline split over n cards: even, with fewer on the last card (it also holds the output
+  // layer, the MTP block and the draft head).
+  static std::vector<int> default_pp_split(int n_layer, int n_cards);
+  // Layer split that leaves room for the longest context: reads the tensor sizes from the GGUF and the free VRAM of
+  // the cards now, and tries every split (and, when vision_card is null, every card for the image encoder, which
+  // takes vision_bytes). reserve[r] = bytes kept free on card r besides weights, GDN states and KV cache.
+  // Returns the layers per card; *ctx_out = the context it fits (estimate), *vision_card = the chosen card index.
+  static std::vector<int> plan_pp_split(const std::string& path, const std::vector<int>& devices,
+                                        const std::vector<size_t>& reserve, bool kv_q8, size_t vision_bytes,
+                                        int* vision_card, int* ctx_out);
+  GType tok_embd_type = GType::IQ2_S;
   // Draft vocabulary: the MTP drafts score only these tokens (the target still scores all of them, so the output
   // distribution does not change; drafts outside the subset are just never proposed). Call before a Decoder runs
   // (its graphs capture the choice). Empty = full vocabulary. Each card's part is padded to a multiple of 128 rows.
@@ -94,10 +117,12 @@ class Model {
   Hparams hp_;
   std::unique_ptr<GGUF> g_;
   std::vector<Shard> shards;
-  uint8_t* tok_embd = nullptr;  // Q27_EMBD_HOST=1 only: raw IQ2_S rows in pinned, mapped host memory (both cards)
+  uint8_t* tok_embd = nullptr;  // raw embedding rows in pinned, mapped host memory (Q27_EMBD_HOST=1, or a large table)
   int64_t tok_embd_row_bytes = 0;
 
  private:
+  int tp_ = 1;
+  bool pp_ = false;
   void load_shard(Shard& sh, int tp);
   void load_mtp(Shard& sh, int tp);  // the MTP block, after all main layers (so the re-quantization has time)
   // Load-time replacements of GGUF tensors (the MTP layer re-quantized, Q27_MTP_TYPE); empty after the constructor.
@@ -145,10 +170,12 @@ class Decoder {
   // draft probability of the drawn token (card 0's copy).
   void draft_info(float* top1, float* pdraw);
   int n_ctx() const { return n_ctx_; }
-  // KV cache bytes per token on each card (16 attention layers + MTP layer, K and V).
+  // KV cache bytes per token on a card (its attention layers + the MTP layer on the last card, K and V); without an
+  // argument the largest over the cards (the size of the per-card host buffers).
   static size_t kv_bytes_per_token(const Model& m, bool kv_q8 = false);
-  // Device memory the decoder takes on each card apart from the KV caches (estimate, bytes).
-  static size_t fixed_bytes(const Model& m);
+  static size_t kv_bytes_per_token_card(const Model& m, int card, bool kv_q8);
+  // Device memory the decoder takes on card `card` apart from the KV caches (estimate, bytes).
+  static size_t fixed_bytes(const Model& m, int card = 0);
   // Largest context (multiple of 256, at most the trained context) that leaves reserve[r] bytes free
   // on card r. Reads the free memory now.
   static int fit_ctx(const Model& m, const std::vector<size_t>& reserve, bool kv_q8 = false);
@@ -171,6 +198,9 @@ class Decoder {
   int rope_delta() const { return rope_delta_; }
   static constexpr int kPrefillMin = 16;
   int max_batch() const { return pmb_; }
+  // Tokens the server passes to one prefill() call between cancel checks: 2048, or 8 batches with the layer split
+  // (its prompt reading is pipelined over the batches of one call).
+  int prefill_chunk() const { return m_.pp() && r_.size() > 1 ? 8 * pmb_ : 2048; }
   // Test hook: read M tokens (M <= max_batch) as one prefill pass and keep the logits of every row.
   // Then prefill_logits_to_host(out, t) copies the logits of row t.
   void prefill_logits(const int* tokens, int M);
@@ -301,6 +331,32 @@ class Decoder {
   __nv_bfloat16* pex2_data_ = nullptr;  // [2 halves][2 slots][2 ranks][pmb/2][5120]
   int* pex2_flags_ = nullptr;           // [2 halves][2 slots][2 ranks][32]
   std::vector<int> gdn_idx_, attn_idx_; // layer -> GDN state index / KV cache index
+  // ---- pipeline split (Model::pp())
+  // Decode: channel c < n_cards-1 carries the residual stream of card c to card c+1 (kMaxT x n_embd floats, then the
+  // position and GDN plane); channel n_cards-1 carries the verify inputs from the last card to card 0 (4 tokens,
+  // position, plane). Mapped host memory; a flag per channel holds the step counter of the message (dstep + 1).
+  float* pp_data_ = nullptr;          // [n_cards][kPpSlot]
+  int* pp_flags_ = nullptr;           // [n_cards][32]
+  int* pp_err_ = nullptr;
+  static constexpr int kPpSlot = kMaxT * 5120 + 16;
+  void pp_send(int ri, int T);        // card ri -> ri+1: x (T rows), dpos, dplane
+  void pp_recv(int ri, int T);        // card ri <- ri-1
+  void pp_send_in(int ri);            // last card -> card 0: dtok[4], dpos, dplane
+  void pp_recv_in(int ri);
+  bool pp_stale_ = false;             // after spec_step: only the last card knows the accepted GDN plane
+  void pp_sync_planes();
+  // Prompt reading: card by card; the residual stream of the batch moves through a pinned host buffer.
+  float* pp_xfer_ = nullptr;          // [pmb][n_embd]
+  std::vector<cudaEvent_t> ev_pp_;    // per card: its rows are in pp_xfer_
+  void prefill_batch_pp(const int* tokens, int M, bool last, bool all_logits, bool exchange);
+  // Pipelined prompt reading (one host thread per card): card c reads batch b+1 while card c+1 reads batch b. Each
+  // boundary c -> c+1 has two pinned buffers (batch parity); ev_sent_[c][k] (card c) marks the rows written,
+  // ev_recvd_[c][k] (card c+1) marks them read.
+  std::vector<std::array<float*, 2>> pp_xf_;
+  std::vector<std::array<cudaEvent_t, 2>> ev_sent_, ev_recvd_;
+  int* pp_stage_ = nullptr;           // pinned: the call's tokens, batch positions and IMRoPE rows
+  size_t pp_stage_n_ = 0;
+  void prefill_pp(const int* tokens, int n, const int* rope3);
   void prefill_alloc();
   void pf2_alloc();
   void pf2_part(int ri, int p, const PfHalf& hv);

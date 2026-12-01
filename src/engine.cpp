@@ -328,7 +328,9 @@ void Engine::prefill_with_ckpts(Job& j, const GenRequest& R, int from) {
   for (int p = opt_.ckpt_every; p < n; p += opt_.ckpt_every) cps.push_back(p);
   std::sort(cps.begin(), cps.end());
   cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
-  constexpr int kChunk = 2048;  // cancel checks between chunks (about 3 s)
+  // cancel checks between chunks (about 3 s); the layer split reads several batches per call, so its cards work on
+  // different batches at the same time (Decoder::prefill_chunk)
+  const int kChunk = dec_.prefill_chunk();
   // Text rows use position = cache row - delta; with images every row gets explicit positions (R.rope).
   if (R.images.empty() && dec_.rope_delta() != 0) dec_.set_rope_delta(0);
   std::vector<int> ids;

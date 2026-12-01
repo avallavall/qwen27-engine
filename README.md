@@ -285,7 +285,8 @@ llama.cpp link a llama.cpp build (`Q27_LLAMA_BIN`) and its source headers (`Q27_
 | `tools\` | `q27_server.cpp`, tests, benchmark tools, `env.bat` |
 | `bench\` | benchmark and check scripts, llama.cpp reference tools |
 | `data\` | `draft_vocab.bin` (token ranking for the MTP drafts, made by `bench\make_draft_vocab.py`) |
-| `docs\` | [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PERFORMANCE.md](docs/PERFORMANCE.md), [PRECISION.md](docs/PRECISION.md) |
+| `docs\` | [ARCHITECTURE.md](docs/ARCHITECTURE.md), [PERFORMANCE.md](docs/PERFORMANCE.md), [PRECISION.md](docs/PRECISION.md), [LAYER-SPLIT.md](docs/LAYER-SPLIT.md) |
+| `quant8\` | scripts that made the Q8_0 / Q6_K files from the original weights (WSL2 + Docker) |
 | `research\` | design research written before the code, with sources |
 | `PLAN.md` | development plan, milestone status and the full measurement log |
 | `third_party\` | cpp-httplib, nlohmann/json, stb_image |
@@ -295,7 +296,9 @@ llama.cpp link a llama.cpp build (`Q27_LLAMA_BIN`) and its source headers (`Q27_
 - One model file.
 - Linux is tested only under WSL2 (Ubuntu 24.04, 2026-10-07). All tests pass there, and the logits are the same as on
   Windows. WSL runs on the Windows driver, so its speed is not a Linux number. A native Linux install is not tested.
-- One server uses one or two cards. The split over two cards is fixed. One card (tested 2026-10-21, text only):
+- The tensor split uses one or two cards; it is fixed. With more cards, or for the 8-bit (Q8_0) and 6-bit (Q6_K)
+  files, the layer split runs the model over any number of cards (`--split layer`, `arranca-q27-pp.ps1`): see
+  [docs/LAYER-SPLIT.md](docs/LAYER-SPLIT.md). One card (tested 2026-10-21, text only):
   36 ms per step (two cards: 21 ms), and the context must be set by hand. The automatic size keeps reserves meant
   for two cards and gives only about 12k tokens. `--ctx 65536` with `Q27_PREFILL_BATCH=512` fits a 16 GB card
   without a screen (peak 15.6 GB).
