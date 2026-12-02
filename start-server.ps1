@@ -19,17 +19,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-# Model files: -Model / -Mmproj, else $env:Q27_MODEL / $env:Q27_MMPROJ, else models\ in this repo, else a
-# qwen38_27\models\Qwen3.8-27B folder next to this repo.
+# Model files: -Model / -Mmproj, else $env:Q27_MODEL / $env:Q27_MMPROJ, else models\ in this repo.
 function Find-ModelFile([string]$given, [string]$envName, [string]$file) {
   if ($given) { return $given }
   $e = [Environment]::GetEnvironmentVariable($envName)
   if ($e) { return $e }
-  foreach ($d in @((Join-Path $PSScriptRoot "models"), (Join-Path $PSScriptRoot "..\qwen38_27\models\Qwen3.8-27B"))) {
-    $p = Join-Path $d $file
-    if (Test-Path $p) { return (Resolve-Path $p).Path }
-  }
-  return (Join-Path (Join-Path $PSScriptRoot "models") $file)
+  $p = Join-Path (Join-Path $PSScriptRoot "models") $file
+  if (Test-Path $p) { return (Resolve-Path $p).Path }
+  return $p
 }
 $Model = Find-ModelFile $Model "Q27_MODEL" "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
 if ($NoVision -or $Mmproj -eq "none") { $Mmproj = "" } else { $Mmproj = Find-ModelFile $Mmproj "Q27_MMPROJ" "mmproj-Qwen3.8-27B-BF16.gguf" }

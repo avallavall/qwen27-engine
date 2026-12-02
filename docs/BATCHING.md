@@ -60,18 +60,18 @@ q27_server -m model.gguf --slot-ctx 131072,65536      # the context of each slot
   does not fit a small slot waits for a larger one.
 - `--busy-chunk N`: prompt tokens read per call while other requests are generating (default 1024). Those requests
   pause during each call, so a smaller value keeps their tokens flowing and makes the new prompt slower to read.
-- `arranca-q27.ps1` passes `-Parallel` (default 2) and `-SlotCtx`. `arranca-q27-pp.ps1` starts a main slot of `-MainCtx`
-  tokens (180,224, the window Qwen Code is set to) and 2 subagent slots that share the rest (1 for Q8_0 with the hybrid
-  split). `-Parallel 1` gives the old behaviour: one request at a time, the whole context for it.
+- `arranca-q27-pp.ps1` (Q6_K, layer split) starts a main slot of `-MainCtx` tokens (180,224, the window Qwen Code is
+  set to) and 2 subagent slots that share the rest: 180,224 + 2 x 137,728. `-Parallel 1` gives the old behaviour: one
+  request at a time, the whole context for it.
 
-Slots of `arranca-q27-pp.ps1` (2026-12-02, q8_0 KV, vision on):
+Slots with `--parallel 3 --main-ctx 180224` (2026-12-02, q8_0 KV, vision on):
 
-| Weights | `-Split layer` | `-Split hybrid` |
+| Weights | `--split layer` | `--split hybrid` |
 |---|---|---|
-| Q8_0 | 180,224 + 2 x 52,992 | 180,224 + 65,024 (3 slots: 180,224 + 2 x 25,856) |
+| Q8_0 | 180,224 + 2 x 52,992 | 180,224 + 2 x 25,856 (2 slots: 180,224 + 65,024) |
 | Q6_K | 180,224 + 2 x 137,728 | 180,224 + 2 x 103,424 |
 
-With an f16 KV cache (`-Kv f16`) one slot holds 167,936 tokens with Q8_0 and 258,048 with Q6_K (layer split).
+With an f16 KV cache (`Q27_KV=f16`, or `-Kv f16` in the script) one slot holds 167,936 tokens with Q8_0 and 258,048 with Q6_K (layer split).
 - `/props` reports `total_slots` and `slot_ctx`.
 
 ## Memory

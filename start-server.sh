@@ -30,16 +30,12 @@ while [ $# -gt 0 ]; do
 done
 case "$kv" in q8_0|f16) ;; *) echo "--kv must be q8_0 or f16" >&2; exit 1 ;; esac
 
-# Model files: --model / --mmproj, else $Q27_MODEL / $Q27_MMPROJ, else models/ in this repo, else a
-# qwen38_27/models/Qwen3.8-27B folder next to this repo.
+# Model files: --model / --mmproj, else $Q27_MODEL / $Q27_MMPROJ, else models/ in this repo.
 find_model_file() {  # <given> <env var name> <file name>
   if [ -n "$1" ]; then echo "$1"; return; fi
   local e=${!2:-}
   if [ -n "$e" ]; then echo "$e"; return; fi
-  local d
-  for d in models ../qwen38_27/models/Qwen3.8-27B; do
-    if [ -f "$d/$3" ]; then realpath "$d/$3"; return; fi
-  done
+  if [ -f "models/$3" ]; then realpath "models/$3"; return; fi
   echo "models/$3"
 }
 model=$(find_model_file "$model" Q27_MODEL Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf)

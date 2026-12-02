@@ -45,19 +45,15 @@ public static class IconArt {
   }
 }
 "@
-# Gradient ends (top -> bottom) of each mode: blue = IQ3_S tensor split, green = Q8_0 layer split, yellow = Q6_K layer
-# split, teal = Q8_0 hybrid split, orange = Q6_K hybrid split. A new mode: add a line to $modes and run the script.
+# Gradient ends (top -> bottom) of each mode: yellow = Q6_K layer split. A new mode: add a line to $modes (with a
+# comma after the line before it) and run the script.
 function Get-Grad([int[]]$top, [int[]]$bot) {
   @([Drawing.Color]::FromArgb($top[0], $top[1], $top[2]), [Drawing.Color]::FromArgb($bot[0], $bot[1], $bot[2]))
 }
 $sp = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $OutDir) { $OutDir = $sp }
 $modes = @(
-  @{ file = "q27-3bit-tp.ico"; grad = Get-Grad (31, 28, 77) (98, 101, 239); bits = "3 bit"; split = "TP";      glyph = "3" },
-  @{ file = "q27-8bit-pp.ico"; grad = Get-Grad (25, 70, 40) (89, 218, 132); bits = "8 bit"; split = "PP";      glyph = "8" },
-  @{ file = "q27-6bit-pp.ico"; grad = Get-Grad (83, 70, 22) (255, 218, 82); bits = "6 bit"; split = "PP";      glyph = "6" },
-  @{ file = "q27-8bit-hybrid.ico"; grad = Get-Grad (16, 62, 74) (64, 200, 222); bits = "8 bit"; split = "TP+PP"; glyph = "8" },
-  @{ file = "q27-6bit-hybrid.ico"; grad = Get-Grad (92, 44, 14) (255, 146, 56); bits = "6 bit"; split = "TP+PP"; glyph = "6" }
+  @{ file = "q27-6bit-pp.ico"; grad = Get-Grad (83, 70, 22) (255, 218, 82); bits = "6 bit"; split = "PP"; glyph = "6" }
 )
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 foreach ($m in $modes) {

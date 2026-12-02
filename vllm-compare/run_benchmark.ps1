@@ -26,7 +26,7 @@ if (-not $OutDir) { $OutDir = Join-Path $Root ("results\run-" + (Get-Date -Forma
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $Jsonl   = Join-Path $OutDir "results.jsonl"
 $LogFile = Join-Path $OutDir "driver.log"
-$Arranca = Join-Path $Repo "arranca-q27.ps1"
+$Arranca = Join-Path $Repo "arranca-q27-pp.ps1"
 $Bench   = Join-Path $Root "bench_serve.py"
 $script:q27Stopped = $false
 $script:vllmStarted = $false
@@ -102,7 +102,7 @@ try {
   # ---- 1) engine (q27 stays up)
   if (-not $SkipEngine) {
     if (-not ((Test-Health "http://127.0.0.1:8080") -and (Test-Health "http://127.0.0.1:8082"))) {
-      Log "q27 is not up (both servers needed): start it first (Arrancar qwen27)"; throw "q27 not up"
+      Log "q27 is not up (both servers needed): start it first (arranca-q27-pp.ps1)"; throw "q27 not up"
     }
     Snap-Vram "engine loaded"
     Run-Suite "engine" "http://127.0.0.1:8080/v1" "http://127.0.0.1:8082/v1" $key

@@ -178,7 +178,7 @@ This starts the server on `http://127.0.0.1:8081`, with vision when the mmproj f
 powershell -File start-server.ps1 -ApiKey <key> -Kv f16
 ```
 
-`arranca-q27.ps1` takes the same `-Kv f16`. Without a script, set the environment variable `Q27_KV=f16` before you
+`arranca-q27-pp.ps1` takes the same `-Kv f16`. Without a script, set the environment variable `Q27_KV=f16` before you
 start `build\q27_server.exe` (the test tools read it too).
 
 | Option | Default | Meaning |
@@ -192,13 +192,14 @@ start `build\q27_server.exe` (the test tools read it too).
 | `-Model`, `-Mmproj` | see [Model files](#model-files) | model paths; `-NoVision` for text only |
 | `-LogDir` | none | write every request and result as JSON files (for debugging and the checks below) |
 
-`arranca-q27.ps1` replaces a `llama-server` on port 8080: it listens on all interfaces, reads the API key that
-Qwen Code sends from `~\.qwen\.env` (`QWEN_LOCAL_API_KEY`), asks before it stops a running `llama-server`, and
-checks that the new server answers. It puts the main server on the card that drives the screen plus one more card.
-With a third card it also starts a subagent server on port 8082: one card, 64k context, no vision, the same key.
-`-NoSub` starts the main server only. `-Devices "1,0"`, `-SubDevice 2`, `-SubPort` and `-SubCtx` override the
-defaults. Qwen Code sends a subagent there when its model is a second `modelProviders` entry with
-`baseUrl` `http://127.0.0.1:8082/v1` (for `Explore`: `agents.builtin.exploreModel`).
+`arranca-q27-pp.ps1` is the start script for daily use: the Q6_K file split by layers over all the cards
+([docs/LAYER-SPLIT.md](docs/LAYER-SPLIT.md)), on port 8080. It
+listens on all interfaces, reads the API key that Qwen Code sends from `~\.qwen\.env` (`QWEN_LOCAL_API_KEY`), asks
+before it stops a running server, and checks that the new server answers. It serves 3 requests at the same time: a
+main slot of 180,224 tokens and 2 subagent slots of 137,728 ([docs/BATCHING.md](docs/BATCHING.md)). The subagents
+use the same port: in Qwen Code their model is a second `modelProviders` entry with the same `baseUrl` and a
+`contextWindowSize` of 137,728 (for `Explore`: `agents.builtin.exploreModel`), and `agents.maxParallelAgentsByModel`
+keeps them to 2 at a time.
 
 On Linux, `./start-server.sh --api-key <key>` does the same. It takes the same options in lower case (`--port`,
 `--bind`, `--ctx`, `--effort`, `--kv f16`, `--model`, `--mmproj`, `--no-vision`, `--log-dir`). Options after `--`

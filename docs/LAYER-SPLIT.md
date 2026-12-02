@@ -54,7 +54,7 @@ Server, `vllm-compare\bench_serve.py` (same requests as the vLLM comparison in `
 
 ## Hybrid split
 
-`--split hybrid` (`arranca-q27-pp.ps1 -Split hybrid`): the first two cards run the first 46 layers in tensor parallel
+`--split hybrid`: the first two cards run the first 46 layers in tensor parallel
 (each card half of every layer, cross-card sums between the two), the third card runs the last 18 layers, the output
 layer, the MTP block and the image encoder. In a decode step the pair reads 23 layers' worth each at the same time and
 the third card 18 plus the output layer, where the layer split reads 64 layers one card after the other.
@@ -143,12 +143,12 @@ Q8_0) stays in pinned host memory, mapped into the cards that read it (4 rows pe
 ## Usage
 
 ```
-powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1                  # Q8_0, all cards, vision, :8080 + :8082
-powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1 -Quant Q6_K      # Q6_K
+powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1                  # Q6_K, all cards, vision, :8080
+powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1 -Model <file>    # another file, for example Q8_0
 ```
 
 The server options behind it: `--split layer`, `--pp-layers 20,24,20` (default: planned), `--vision-device N`
-(default: planned), `--port2 8082` (a second port on the same queue, so the subagent clients keep working). The tools
+(default: planned), `--port2 N` (a second port on the same queue). The tools
 (`q27_gen`, `q27_ppl`, ...) use the layer split with more than two devices, or with `Q27_SPLIT=layer`
 (`Q27_PP_LAYERS=a,b,c` for the counts).
 
