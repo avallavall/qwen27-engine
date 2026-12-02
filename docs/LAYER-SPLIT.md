@@ -8,6 +8,7 @@ cards (pipeline split): each card holds a range of whole layers. The tensor spli
 ## Contents
 
 - [Measured results](#measured-results)
+- [Hybrid split](#hybrid-split)
 - [Model files](#model-files)
 - [How the layer split works](#how-the-layer-split-works)
 - [Q8_0 kernels](#q8_0-kernels)
@@ -45,11 +46,44 @@ Server, `vllm-compare\bench_serve.py` (same requests as the vLLM comparison in `
 | vLLM 0.32 FP8, pipeline parallel, 3 cards, 180k, no MTP | 14.6 tok/s | 0.5 s / 14.6 | 138.7 s / 709 | yes |
 
 - Measured with one request at a time: with 4 or 8 users the total stayed at the one-user speed and the others
-  queued. Since 2026-12-02 the server batches up to 4 requests (`--parallel`, 3 in `arranca-q27-pp.ps1`): Q8_0 with 3
+  queued. Since 2026-12-02 the server batches up to 4 requests (`--parallel`, 2 by default in `arranca-q27-pp.ps1`): Q8_0 with 3
   users gives 48 tok/s in total, first token in 0.6 s ([BATCHING.md](BATCHING.md)).
 - Prompt reading is pipelined over the cards (below): 1725 tok/s against 803 tok/s card after card on the same prompt,
   with the same answer at temperature 0. Q8_0 reads prompts faster than Q6_K: its GEMM uses the int8 weights as they
   are.
+
+## Hybrid split
+
+`--split hybrid` (`arranca-q27-pp.ps1 -Split hybrid`): the first two cards run the first 46 layers in tensor parallel
+(each card half of every layer, cross-card sums between the two), the third card runs the last 18 layers, the output
+layer, the MTP block and the image encoder. In a decode step the pair reads 23 layers' worth each at the same time and
+the third card 18 plus the output layer, where the layer split reads 64 layers one card after the other.
+
+Q8_0, 3 x RTX 5060 Ti, 2026-12-02 (`q27_gen ... sample`, the same conditions for both rows):
+
+| Split | ms per step, 1 sequence | 3 sequences batched |
+|---|---|---|
+| layer, 3 cards | 87.2 | 121.8 (61 tok/s total) |
+| hybrid 42 + 22 | 67.4 | |
+| hybrid 46 + 18 | 63.7 (1.37x faster) | 95.9 (75 tok/s total) |
+| hybrid 38 + 26 | 69.6 | |
+
+Server with vision and 3 slots (`bench_serve.py`):
+
+| Split | text, 1 user | text, 3 users (total) | image, 3 users (total) | 60k-token prompt |
+|---|---|---|---|---|
+| layer | 32 tok/s | 48 tok/s | 43 tok/s | |
+| hybrid 46 + 18 | 48 tok/s | 88 tok/s | 71 tok/s | 34 s (1744 tok/s) |
+
+- Quality: the pair's cross-card sums use the q8 wire of the tensor split. Against the layer split on the same Q8_0
+  file: mean KLD 0.00049, same top token 99.3%, PPL 2.2397 (layer split 2.2401). Greedy speculative decoding gives the
+  same tokens as plain decoding; batched slots are bit-identical whatever the other slots read.
+- Context (Q8_0, vision): the pair holds the KV cache of 12 attention layers at half the heads each, and card 0 keeps
+  room for the desktop, so the pair limits the context: 1 slot 258,304 tokens, 2 slots 179,712 + 65,536, 3 slots
+  101,120 + 2 x 65,536 (layer split: 262,144; 235,776 + 65,536; 155,136 + 2 x 65,536). With the image encoder on
+  card 1 instead of card 2 the first slot gets 79,104 (3 slots); with 44 + 20 layers card 2 becomes the limit.
+- Prompt reading is pipelined as with the layer split: the pair reads batch b+1 (with its sums) while card 2 reads
+  batch b.
 
 ## Model files
 

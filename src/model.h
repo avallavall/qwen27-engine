@@ -57,10 +57,15 @@ struct Layer {
 // Pipeline split (layer split, Model::pp()): card r keeps whole layers [l0, l1) with all heads (tp = 1 slices). The first
 // card reads the token embedding; the last card keeps the output layer, the MTP block, the draft head and does the
 // sampling. Between cards only the residual stream (T x 5120 floats) moves, through mapped host memory.
+//
+// Hybrid split (stage0_tp = 2): the first pipeline stage is two cards in tensor parallel (each half of every layer of
+// that stage, cross-card sums between the two), the next stage(s) one card each with whole layers.
 struct Shard {
   int dev = 0, rank = 0;
   int l0 = 0, l1 = 0;                  // layers on this card: [l0, l1)
   bool first = true, last = true;      // pipeline stage flags (both true without a pipeline split)
+  int stage = 0;                       // pipeline stage of this card
+  int tp = 1, tp_rank = 0;             // tensor-parallel group of this card's stage: size, and this card's rank in it
   float* next_norm = nullptr;          // pipeline: attn_norm of layer l1 (the next card's first layer), for the last sum
   int kh = 16, vh = 48;    // GDN K / V heads
   int qh = 24, kvh = 4;    // attention q / kv heads
@@ -89,14 +94,19 @@ struct Shard {
 
 class Model {
  public:
-  // devices: the cards. pp_layers empty: tensor parallel over 1 or 2 cards. pp_layers = layers per card (sum 64, one
-  // entry per device): pipeline split, any number of cards.
-  Model(const std::string& path, const std::vector<int>& devices, const std::vector<int>& pp_layers = {});
+  // devices: the cards. pp_layers empty: tensor parallel over 1 or 2 cards. pp_layers = layers per pipeline stage (sum
+  // 64): pipeline split. stage0_tp = 1: one card per stage (one entry per device). stage0_tp = 2 (hybrid): the first
+  // stage is the first two devices in tensor parallel, then one card per stage (devices = stages + 1).
+  // Without pp_layers the environment chooses (tools): Q27_SPLIT=layer|hybrid, Q27_PP_LAYERS=a,b,...
+  Model(const std::string& path, const std::vector<int>& devices, const std::vector<int>& pp_layers = {}, int stage0_tp = 1);
   ~Model();
   const Hparams& hp() const { return hp_; }
-  int tp() const { return tp_; }                     // tensor-parallel degree: 1 or 2 (1 with a pipeline split)
-  bool pp() const { return pp_; }                    // pipeline split over the cards
+  int tp() const { return tp_; }                     // largest tensor-parallel group: 1 or 2 (2 for the hybrid split)
+  bool pp() const { return pp_; }                    // pipeline split over the cards (also the hybrid split)
+  bool hybrid() const { return pp_ && tp_ == 2; }    // first stage = two cards in tensor parallel
   int n_cards() const { return (int)shards.size(); }
+  int n_stages() const { return shards.empty() ? 0 : shards.back().stage + 1; }
+  int stage_card(int stage) const;                   // index of the first card (tensor-parallel rank 0) of a stage
   // Layers per card for a pipeline split over n cards: even, with fewer on the last card (it also holds the output
   // layer, the MTP block and the draft head).
   static std::vector<int> default_pp_split(int n_layer, int n_cards);

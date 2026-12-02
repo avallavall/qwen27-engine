@@ -8,8 +8,11 @@
 #         powershell -File arranca-q27-pp.ps1 -Quant Q6_K     ->  Q6_K (faster, almost the same quality)
 #         powershell -File arranca-q27-pp.ps1 -Port2 0        ->  port 8080 only
 #         powershell -File arranca-q27-pp.ps1 -Parallel 1     ->  one request at a time (as before)
-# It serves -Parallel requests at the same time (default 3: the first gets the largest context that fits, the others
-# -SlotCtx each); they advance in one batched step: with 3 users about 1.9x the total speed of one.
+#         powershell -File arranca-q27-pp.ps1 -Split hybrid   ->  cards 0+1 in tensor parallel + card 2: about 1.5x faster
+# It serves -Parallel requests at the same time (default 2: the first gets the largest context that fits, the others
+# -SlotCtx each); they advance in one batched step. Q8_0 with vision, context of the first slot:
+#   -Split layer:  1 slot 262,144 | 2 slots 235,776 + 65,536 | 3 slots 155,136 + 2 x 65,536
+#   -Split hybrid: 1 slot 258,304 | 2 slots 179,712 + 65,536 | 3 slots 101,120 + 2 x 65,536
 # The API key is read when the script runs: -ApiKey, else $env:Q27_API_KEY, else QWEN_LOCAL_API_KEY from
 # ~\.qwen\.env (the key Qwen Code sends). It is never written to a file.
 param(
@@ -21,7 +24,10 @@ param(
   [string]$ApiKey = "",
   [string]$Effort = "medium",    # default reasoning effort: low, medium, xhigh
   [int]$Ctx = 0,                 # 0 = the largest context that fits (262144 with q8_0 KV)
-  [int]$Parallel = 3,            # requests served at the same time (1-4; both ports share them); 1 = one at a time
+  [int]$Parallel = 2,            # requests served at the same time (1-4; both ports share them); 1 = one at a time
+  [ValidateSet("layer", "hybrid")]
+  [string]$Split = "layer",      # hybrid: the first two cards in tensor parallel over 46 layers, the third 18 (about
+                                 # 1.4x faster per step, less context: see docs\LAYER-SPLIT.md)
   [int]$SlotCtx = 65536,         # context of each extra request slot (the first slot gets the rest)
   [ValidateSet("q8_0", "f16")]
   [string]$Kv = "q8_0",
@@ -87,9 +93,14 @@ if (-not $Devices) {
 $n = @($Devices -split ',').Count
 if ($n -lt 2) { Write-Host "The 8-bit model needs at least two cards (found $n)." -ForegroundColor Red; exit 1 }
 
-$argumentos = @("-m", $Model, "--host", $Bind, "--port", "$Port", "--devices", $Devices, "--split", "layer",
+$argumentos = @("-m", $Model, "--host", $Bind, "--port", "$Port", "--devices", $Devices, "--split", $Split,
                 "--reasoning-effort", $Effort, "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0")
 if ($Port2 -gt 0) { $argumentos += @("--port2", "$Port2") }
+if ($Split -eq "hybrid") {
+  # the first two cards (the screen card first) in tensor parallel, the third card the last layers and the image encoder
+  if (-not $Layers) { $Layers = "46,18" }
+  $argumentos += @("--vision-device", ($Devices -split ',')[-1].Trim())
+}
 if ($Layers) { $argumentos += @("--pp-layers", $Layers) }
 if ($Ctx -gt 0) { $argumentos += @("--ctx", "$Ctx") }
 if ($Parallel -gt 1) { $argumentos += @("--parallel", "$Parallel", "--sub-ctx", "$SlotCtx") }

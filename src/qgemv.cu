@@ -662,7 +662,7 @@ __device__ __forceinline__ void dot_chunk(const uint32_t (&w)[Tr<T>::cw], const 
   }
 }
 
-template <GType T, int NC>
+template <GType T, int NC, int G>
 __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8_t* __restrict__ xq,
                                                           const float* __restrict__ xd, float* __restrict__ y,
                                                           const uint32_t* __restrict__ tables) {
@@ -683,14 +683,14 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
   const int warp = threadIdx.x >> 5;
   const int sub = lane & 7;
   const int lb = lane >> 3;
-  const int units = m.ntiles * m.ks * m.G;
+  const int units = m.ntiles * m.ks * G;
 
   // Weights do not depend on the previous kernel: bring the first chunks of this warp's first unit into L2
   // while the previous kernel finishes, then wait for the activations.
   {
     const int unit = blockIdx.x * NWARPS + warp;
-    if (unit < units && unit % m.G == 0) {
-      const int tu = unit / m.G;
+    if (unit < units && unit % G == 0) {
+      const int tu = unit / G;
       const int tile = tu / m.ks, seg = tu - (tu / m.ks) * m.ks;
       const int b_end = min(nb, seg * m.seg_nb + m.seg_nb);
 #pragma unroll
@@ -705,7 +705,7 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
 
   for (int unit = blockIdx.x * NWARPS + warp; unit < units; unit += gridDim.x * NWARPS) {
     // unit = (tile, segment) x column group; neighbouring units share the tile and segment (same weights)
-    const int g = unit % m.G, tu = unit / m.G;
+    const int g = unit % G, tu = unit / G;  // G is a compile-time constant: free for G = 1
     const int tile = tu / m.ks;
     const int seg = tu - tile * m.ks;
     const int b_beg = seg * m.seg_nb;
@@ -744,6 +744,31 @@ __global__ void __launch_bounds__(NWARPS * 32) gemv_kernel(MatArgs m, const int8
     constexpr int PER = V > 32 ? V / 32 : 1;
     constexpr int shift = V == 8 ? 2 : V == 16 ? 1 : 0;
     const bool writer = (lane & ((1 << shift) - 1)) == 0;
+    if constexpr (PER == 1 && G == 1) {
+      // 1-4 columns: the original write-back (the compiler schedules this form about 3% faster than the loop below)
+      const int idx = lane >> shift;
+      const int r = idx / NC, c = idx % NC;
+      const int row = tile * 8 + r;
+      if (m.ks == 1) {
+        if (writer) y[(size_t)c * m.N + row] = acc[0];
+        continue;
+      }
+      if (writer) m.partial[((size_t)seg * m.N + row) * NC + c] = acc[0];
+      __threadfence();
+      unsigned prev = 0;
+      if (lane == 0) prev = atomicAdd(&m.counters[tile], 1u);
+      prev = __shfl_sync(0xffffffffu, prev, 0);
+      if (prev == (unsigned)m.ks - 1) {
+        __threadfence();
+        if (writer) {
+          float s = 0.f;
+          for (int k = 0; k < m.ks; k++) s += __ldcg(&m.partial[((size_t)k * m.N + row) * NC + c]);
+          y[(size_t)c * m.N + row] = s;
+        }
+        if (lane == 0) m.counters[tile] = 0;
+      }
+      continue;
+    }
     if (m.ks == 1) {
 #pragma unroll
       for (int j = 0; j < PER; j++) {
@@ -805,13 +830,13 @@ void choose_split(int ntiles, int nb, int want, int& ks, int& seg_nb) {
 }
 
 // G column groups of NC columns in one launch (see MatArgs::G).
-template <GType T, int NC>
-void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStream_t s, int G = 1) {
+template <GType T, int NC, int G = 1>
+void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStream_t s) {
   static int nsm_dev[16] = {}, occ_dev[16] = {};
   int dev; CK(cudaGetDevice(&dev));
   if (!nsm_dev[dev]) {
     CK(cudaDeviceGetAttribute(&nsm_dev[dev], cudaDevAttrMultiProcessorCount, dev));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_dev[dev], gemv_kernel<T, NC>, NWARPS * 32, 0));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_dev[dev], gemv_kernel<T, NC, G>, NWARPS * 32, 0));
   }
   const int resident = nsm_dev[dev] * occ_dev[dev];  // CTAs that fit at once
   MatArgs a{m.f[0], m.f[1], m.f[2], m.f[3], m.d, m.N, m.K, m.nb, m.ntiles, 1, 0, nullptr, nullptr, G};
@@ -832,7 +857,7 @@ void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStre
   const int units = m.ntiles * a.ks * G;
   int blocks = (units + NWARPS - 1) / NWARPS;
   if (blocks > resident) blocks = resident;
-  launch_k(gemv_kernel<T, NC>, blocks, NWARPS * 32, 0, s, a, xq, xd, y, device_tables());
+  launch_k(gemv_kernel<T, NC, G>, blocks, NWARPS * 32, 0, s, a, xq, xd, y, device_tables());
 }
 
 // Columns 1, 2, 4 and 8 have their own kernels; 3 runs as 4 and 5..7 as 8 (the extra columns read the caller's
@@ -841,7 +866,7 @@ void launch(const QMat& m, const int8_t* xq, const float* xd, float* y, cudaStre
 template <GType T>
 void launch_nc(const QMat& m, const int8_t* xq, const float* xd, float* y, int nc, cudaStream_t s) {
   static const bool groups = [] { const char* e = getenv("Q27_GEMV_GROUPS"); return !(e && e[0] == '0'); }();
-  if (nc > 8 && nc <= 16 && groups) { launch<T, 8>(m, xq, xd, y, s, 2); return; }
+  if (nc > 8 && nc <= 16 && groups) { launch<T, 8, 2>(m, xq, xd, y, s); return; }
   while (nc > 8) {
     launch<T, 8>(m, xq, xd, y, s);
     xq += (size_t)8 * m.K; xd += (size_t)8 * (m.K / 32); y += (size_t)8 * m.N; nc -= 8;

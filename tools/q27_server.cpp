@@ -691,7 +691,7 @@ void Server::routes(httplib::Server& s) {
 void usage() {
   fprintf(stderr,
           "usage: q27_server -m <model.gguf> [--host 127.0.0.1] [--port 8081] [--api-key KEY] [--ctx N] [--devices 0,1]\n"
-          "       [--split tensor|layer] [--pp-layers 22,22,20] [--vision-device N] [--port2 N]\n"
+          "       [--split tensor|layer|hybrid] [--pp-layers 22,22,20] [--vision-device N] [--port2 N]\n"
           "       [--temp 1.0] [--top-p 0.95] [--top-k 20] [--min-p 0.0] [--chat-template-kwargs JSON]\n"
           "       [--reasoning-effort xhigh|medium|low] [--cache-ram MB] [--alias NAME] [--log-dir DIR]\n"
           "       [--mmproj mmproj.gguf] [--image-min-tokens 1024] [--image-max-tokens 4096]\n"
@@ -752,8 +752,22 @@ int main(int argc, char** argv) try {
 
   const auto t0 = clk::now();
   if (o.split.empty()) o.split = o.devices.size() > 2 ? "layer" : "tensor";
-  if (o.split != "layer" && o.split != "tensor") throw std::runtime_error("--split: tensor or layer");
+  if (o.split != "layer" && o.split != "tensor" && o.split != "hybrid") throw std::runtime_error("--split: tensor, layer or hybrid");
   if (o.split == "tensor") o.pp_layers.clear();
+  if (o.split == "hybrid") {
+    // the first two cards in tensor parallel over the first layers, then one card per stage (3 cards: 42 + 22 layers)
+    if (o.devices.size() < 3) throw std::runtime_error("--split hybrid: 3 or more cards");
+    if (o.pp_layers.empty()) {
+      if (o.devices.size() == 3) o.pp_layers = {42, 22};
+      else throw std::runtime_error("--split hybrid with more than 3 cards: give --pp-layers (one count per stage)");
+    }
+    if (o.vision_device < 0) o.vision_device = o.devices[1];  // the second tensor-parallel card: the most room
+    std::string s = "cards " + std::to_string(o.devices[0]) + "+" + std::to_string(o.devices[1]) + " (tensor parallel): " +
+                    std::to_string(o.pp_layers[0]);
+    for (size_t k = 1; k < o.pp_layers.size(); k++)
+      s += ", card " + std::to_string(o.devices[k + 1]) + ": " + std::to_string(o.pp_layers[k]);
+    fprintf(stderr, "hybrid split: %s layers; image encoder on card %d\n", s.c_str(), o.vision_device);
+  }
   if (o.split == "layer" && o.pp_layers.empty()) {
     // the split (and the image encoder's card) that leaves room for the longest context, from the free VRAM now
     constexpr size_t MiB = 1 << 20;
@@ -772,7 +786,7 @@ int main(int argc, char** argv) try {
     for (size_t r = 0; r < o.devices.size(); r++) s += (r ? ", card " : "card ") + std::to_string(o.devices[r]) + ": " + std::to_string(o.pp_layers[r]);
     fprintf(stderr, "layer split: %s layers; image encoder on card %d\n", s.c_str(), o.vision_device);
   }
-  Model model(o.model, o.devices, o.pp_layers);
+  Model model(o.model, o.devices, o.pp_layers, o.split == "hybrid" ? 2 : 1);
   // draft vocabulary: before the Decoder, whose graphs capture it
   if (o.draft_vocab != "0") {
     std::string path = "data/draft_vocab.bin";
@@ -871,7 +885,7 @@ int main(int argc, char** argv) try {
   }
   fprintf(stderr, "q27_server: model loaded in %.1f s; n_ctx %d (%d slot(s): %s), KV %s, %d card(s)%s, lookup min %d; "
           "listening on http://%s:%d%s%s\n", std::chrono::duration<double>(clk::now() - t0).count(), n_ctx, dec.n_slots(),
-          ctx_list.c_str(), q8 ? "q8_0" : "f16", (int)o.devices.size(), o.split == "layer" ? " (layer split)" : "", o.lookup_min,
+          ctx_list.c_str(), q8 ? "q8_0" : "f16", (int)o.devices.size(), o.split == "layer" ? " (layer split)" : o.split == "hybrid" ? " (hybrid split)" : "", o.lookup_min,
           o.host.c_str(), o.port, o.port2 > 0 ? (" and :" + std::to_string(o.port2)).c_str() : "",
           o.api_key.empty() ? "" : " (API key required)");
   if (!http.listen(o.host, o.port)) {

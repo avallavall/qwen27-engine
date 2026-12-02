@@ -58,7 +58,7 @@ q27_server -m model.gguf --slot-ctx 131072,65536      # the context of each slot
 - `--sub-ctx N`: the context of slots 1.. (default 65536). Slot 0 gets the rest of the memory.
 - `--busy-chunk N`: prompt tokens read per call while other requests are generating (default 1024). Those requests
   pause during each call, so a smaller value keeps their tokens flowing and makes the new prompt slower to read.
-- The start scripts pass `-Parallel` (default 2 in `arranca-q27.ps1`, 3 in `arranca-q27-pp.ps1`) and `-SlotCtx`.
+- The start scripts pass `-Parallel` (default 2 in both `arranca-q27.ps1` and `arranca-q27-pp.ps1`) and `-SlotCtx`.
   `-Parallel 1` gives the old behaviour: one request at a time, the whole context for it.
 - `/props` reports `total_slots` and `slot_ctx`.
 
@@ -73,7 +73,13 @@ with the layer split) plus the KV cache of its context. The first slot gets what
 | | 2 | 218,368 + 65,536 |
 | | 4 | 62,720 + 3 x 62,464 |
 | Q8_0, layer split, 3 cards | 1 | 262,144 |
+| | 2 | 235,776 + 65,536 |
 | | 3 | 155,136 + 2 x 65,536 |
+| Q8_0, hybrid split 46 + 18 ([LAYER-SPLIT.md](LAYER-SPLIT.md#hybrid-split)) | 1 | 258,304 |
+| | 2 | 179,712 + 65,536 |
+| | 3 | 101,120 + 2 x 65,536 |
+
+A 65,536-token slot costs the first slot about 80,000 tokens (its KV cache plus its GDN states).
 
 ## How it works
 
