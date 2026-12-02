@@ -80,17 +80,9 @@ add_executable(test_ar tools/test_ar.cu)
 target_compile_options(test_ar PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${Q27_CUDA_FLAGS}>)
 target_link_libraries(test_ar PRIVATE q27core)
 
-add_executable(test_smem tools/test_smem.cu)
-target_compile_options(test_smem PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${Q27_CUDA_FLAGS}>)
-target_link_libraries(test_smem PRIVATE q27core)
-
 add_executable(test_link tools/test_link.cu)
 target_compile_options(test_link PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${Q27_CUDA_FLAGS}>)
 target_link_libraries(test_link PRIVATE q27core)
-
-add_executable(test_ex tools/test_ex.cu)
-target_compile_options(test_ex PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${Q27_CUDA_FLAGS}>)
-target_link_libraries(test_ex PRIVATE q27core)
 
 add_executable(bench_gdn tools/bench_gdn.cu)
 target_compile_options(bench_gdn PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${Q27_CUDA_FLAGS}>)

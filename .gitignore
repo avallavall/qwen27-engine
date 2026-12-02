@@ -11,14 +11,14 @@ refs/
 *.nsys-rep
 *.sqlite
 *.ncu-rep
-arranque-q27*.log*
+logs/
 # model files (download separately, see README.md)
 models/
 *.gguf
 # Python
 .venv/
 __pycache__/
+vllm-compare/deps/
 *.pyc
 # local work notes (not part of the published repo)
-HANDOFF.md
-initial-prompt.md
+notes/

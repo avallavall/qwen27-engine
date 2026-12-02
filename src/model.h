@@ -211,7 +211,9 @@ class Decoder {
   static int fit_ctx(const Model& m, const std::vector<size_t>& reserve, bool kv_q8 = false);
   // Contexts of n_slots slots in the free memory (same reserve): slots 1.. get sub_ctx rows each (less if the memory is
   // short: then all slots get an equal share), slot 0 the rest. Multiples of 256, at most the trained context.
-  static std::vector<int> fit_slots(const Model& m, const std::vector<size_t>& reserve, bool kv_q8, int n_slots, int sub_ctx);
+  // main_ctx > 0: slot 0 gets main_ctx (or all that fits, if less) and the other slots share the rest equally
+  static std::vector<int> fit_slots(const Model& m, const std::vector<size_t>& reserve, bool kv_q8, int n_slots, int sub_ctx,
+                                    int main_ctx = 0);
   bool kv_q8() const { return kv_q8_; }
   // KV cache type from the environment: q8_0 by default (user decision 2026-10-06), Q27_KV=f16 selects f16.
   static bool kv_q8_from_env();

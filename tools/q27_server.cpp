@@ -55,10 +55,12 @@ struct Options {
   // prompt lookup drafts: minimum match length (EngineOptions::lookup_min), 0 = off; Q27_LOOKUP_MIN sets the default
   int lookup_min = EngineOptions{}.lookup_min;
   // requests served at the same time (decoder slots, batched steps); slot_ctx: the context of each slot (else slot 0 the
-  // largest context that fits, the others sub_ctx each)
+  // largest context that fits, the others sub_ctx each; with main_ctx > 0: slot 0 main_ctx, the others an equal share of
+  // the rest)
   int parallel = 1;
   std::vector<int> slot_ctx;
   int sub_ctx = 65536;
+  int main_ctx = 0;
   int busy_chunk = EngineOptions{}.busy_chunk;
 };
 
@@ -700,6 +702,7 @@ void usage() {
           "       [--parallel N]   (requests served at the same time, 1-%d, in one batched step; default 1)\n"
           "       [--slot-ctx N,N,..]   (context of each of those slots; default: slot 0 the largest that fits, the\n"
           "                              others --sub-ctx each, %d)\n"
+          "       [--main-ctx N]   (with --parallel 2+: slot 0 gets N tokens, the other slots share the rest equally)\n"
           "       [--busy-chunk N]   (prompt tokens read per call while other requests are generating; default %d)\n",
           kDraftVocabDefault, EngineOptions{}.lookup_min, Decoder::kMaxSeq, Options{}.sub_ctx, EngineOptions{}.busy_chunk);
 }
@@ -743,6 +746,7 @@ int main(int argc, char** argv) try {
     else if (a == "--parallel" || a == "-np") o.parallel = std::stoi(next());
     else if (a == "--slot-ctx") o.slot_ctx = parse_devices(next());
     else if (a == "--sub-ctx") o.sub_ctx = std::stoi(next());
+    else if (a == "--main-ctx") o.main_ctx = std::stoi(next());
     else if (a == "--busy-chunk") o.busy_chunk = std::max(0, std::stoi(next()));
     else if (a == "-h" || a == "--help") { usage(); return 0; }
     else throw std::runtime_error("unknown option " + a);
@@ -828,7 +832,7 @@ int main(int argc, char** argv) try {
     for (size_t r = 0; r < o.devices.size(); r++)
       reserve.push_back((1100 + 300 + (r == 0 ? 600 : 0) + (!o.mmproj.empty() && o.devices[r] == o.vision_device ? 1536 : 0)) * MiB);
     if (o.parallel == 1) slot_ctx = {o.ctx > 0 ? o.ctx : Decoder::fit_ctx(model, reserve, q8)};
-    else slot_ctx = Decoder::fit_slots(model, reserve, q8, o.parallel, o.sub_ctx);
+    else slot_ctx = Decoder::fit_slots(model, reserve, q8, o.parallel, o.sub_ctx, o.main_ctx);
     if (o.parallel > 1 && o.ctx > 0) slot_ctx[0] = std::min(slot_ctx[0], o.ctx);
   }
   for (int& c : slot_ctx) c = std::min(c, model.hp().ctx_train);

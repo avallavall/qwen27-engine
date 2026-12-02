@@ -46,7 +46,7 @@ Server, `vllm-compare\bench_serve.py` (same requests as the vLLM comparison in `
 | vLLM 0.32 FP8, pipeline parallel, 3 cards, 180k, no MTP | 14.6 tok/s | 0.5 s / 14.6 | 138.7 s / 709 | yes |
 
 - Measured with one request at a time: with 4 or 8 users the total stayed at the one-user speed and the others
-  queued. Since 2026-12-02 the server batches up to 4 requests (`--parallel`, 2 by default in `arranca-q27-pp.ps1`): Q8_0 with 3
+  queued. Since 2026-12-02 the server batches up to 4 requests (`--parallel`; `arranca-q27-pp.ps1` starts a main slot and 2 subagent slots, see [BATCHING.md](BATCHING.md#usage)): Q8_0 with 3
   users gives 48 tok/s in total, first token in 0.6 s ([BATCHING.md](BATCHING.md)).
 - Prompt reading is pipelined over the cards (below): 1725 tok/s against 803 tok/s card after card on the same prompt,
   with the same answer at temperature 0. Q8_0 reads prompts faster than Q6_K: its GEMM uses the int8 weights as they
@@ -143,7 +143,7 @@ Q8_0) stays in pinned host memory, mapped into the cards that read it (4 rows pe
 ## Usage
 
 ```
-powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1                  # Q8_0, all cards, 262k, vision, :8080 + :8082
+powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1                  # Q8_0, all cards, vision, :8080 + :8082
 powershell -ExecutionPolicy Bypass -File arranca-q27-pp.ps1 -Quant Q6_K      # Q6_K
 ```
 

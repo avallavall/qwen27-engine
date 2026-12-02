@@ -1,0 +1,42 @@
+2026-12-01T17:32:48  === benchmark start; results in C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu ===
+2026-12-01T17:32:48  engine API key found: True
+2026-12-01T17:32:48  VRAM engine loaded :: 0, 13742 MiB, 16311 MiB | 1, 13408 MiB, 16311 MiB | 2, 15544 MiB, 16311 MiB
+2026-12-01T17:32:48  [engine] --scenario text --concurrency 1 --requests 6 --completion 512
+2026-12-01T18:24:14  === benchmark start; results in C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu ===
+2026-12-01T18:24:14  engine API key found: True
+2026-12-01T18:24:17  >> stopping q27 (Qwen Code and the qwen helpers are offline from here until the restore) ...
+2026-12-01T18:24:25  VRAM q27 stopped :: 0, 1290 MiB, 16311 MiB | 1, 0 MiB, 16311 MiB | 2, 0 MiB, 16311 MiB
+2026-12-01T18:24:25  >> starting vLLM (PP=3, FP8, vision, 180k, KV int8) at http://172.22.52.148:8000/v1 ...
+2026-12-01T18:25:58  VRAM vLLM loaded :: 0, 14937 MiB, 16311 MiB | 1, 14520 MiB, 16311 MiB | 2, 14066 MiB, 16311 MiB
+2026-12-01T18:25:58  [vllm] --scenario image --concurrency 8 --requests 16 --completion 256
+2026-12-01T18:27:34  [vllm] --scenario long --concurrency 1 --requests 1 --completion 128 --long-tokens 100000
+2026-12-01T18:29:42  VRAM vLLM after :: 0, 15930 MiB, 16311 MiB | 1, 15840 MiB, 16311 MiB | 2, 15880 MiB, 16311 MiB
+2026-12-01T18:29:42  >> saving the vLLM container log and removing the container ...
+2026-12-01T18:29:48  >> starting q27 again (own window, outside this process tree) ...
+2026-12-01T18:30:13  >> q27 health: main True, subagent True
+2026-12-01T18:30:13  >> summary: C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu\summary.md
+2026-12-01T18:30:13  === driver exited ===
+2026-12-01T20:30:34  === benchmark start; results in C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu ===
+2026-12-01T20:30:34  engine API key found: True
+2026-12-01T20:30:38  >> stopping q27 (Qwen Code and the qwen helpers are offline from here until the restore) ...
+2026-12-01T20:30:46  VRAM q27 stopped :: 0, 1293 MiB, 16311 MiB | 1, 0 MiB, 16311 MiB | 2, 0 MiB, 16311 MiB
+2026-12-01T20:30:46  >> starting vLLM (PP=3, FP8, vision, 180k, KV int8) at http://172.22.52.148:8000/v1 ...
+2026-12-01T20:32:07  >> vLLM did not start; see vllm-start.log (full container log: /tmp/q27-vllm.log in WSL)
+2026-12-01T20:32:07  >> saving the vLLM container log and removing the container ...
+2026-12-01T20:32:13  >> starting q27 again (own window, outside this process tree) ...
+2026-12-01T20:32:43  >> q27 health: main True, subagent True
+2026-12-01T20:32:43  >> summary: C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu\summary.md
+2026-12-01T20:32:43  === driver exited ===
+2026-12-01T20:34:12  === benchmark start; results in C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu ===
+2026-12-01T20:34:12  engine API key found: True
+2026-12-01T20:34:17  >> stopping q27 (Qwen Code and the qwen helpers are offline from here until the restore) ...
+2026-12-01T20:34:25  VRAM q27 stopped :: 0, 549 MiB, 16311 MiB | 1, 0 MiB, 16311 MiB | 2, 0 MiB, 16311 MiB
+2026-12-01T20:34:25  >> starting vLLM (PP=3, FP8, vision, 180k, KV int8) at http://172.22.52.148:8000/v1 ...
+2026-12-01T20:35:59  VRAM vLLM loaded :: 0, 13744 MiB, 16311 MiB | 1, 13872 MiB, 16311 MiB | 2, 13604 MiB, 16311 MiB
+2026-12-01T20:35:59  [vllm] --scenario long --concurrency 1 --requests 1 --completion 128 --long-tokens 100000
+2026-12-01T20:38:20  VRAM vLLM after :: 0, 14955 MiB, 16311 MiB | 1, 15550 MiB, 16311 MiB | 2, 14928 MiB, 16311 MiB
+2026-12-01T20:38:20  >> saving the vLLM container log and removing the container ...
+2026-12-01T20:38:26  >> starting q27 again (own window, outside this process tree) ...
+2026-12-01T20:38:51  >> q27 health: main True, subagent True
+2026-12-01T20:38:51  >> summary: C:\Users\vall-\Desktop\projectes\qwen27-engine\vllm-compare\results\run-3gpu\summary.md
+2026-12-01T20:38:51  === driver exited ===

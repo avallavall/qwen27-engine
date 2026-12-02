@@ -1663,7 +1663,8 @@ size_t Decoder::fixed_bytes(const Model& m, int card) {
   return states + ((size_t)96 << 20);  // + activations, logits, workspaces, graphs
 }
 
-std::vector<int> Decoder::fit_slots(const Model& m, const std::vector<size_t>& reserve, bool kv_q8, int n_slots, int sub_ctx) {
+std::vector<int> Decoder::fit_slots(const Model& m, const std::vector<size_t>& reserve, bool kv_q8, int n_slots, int sub_ctx,
+                                    int main_ctx) {
   if (n_slots < 1 || n_slots > kMaxSeq) throw std::runtime_error("fit_slots: 1 to " + std::to_string(kMaxSeq) + " slots");
   // rows of KV cache that fit on every card after the fixed part and the GDN states of every slot
   long long rows = 1LL << 40;
@@ -1680,6 +1681,16 @@ std::vector<int> Decoder::fit_slots(const Model& m, const std::vector<size_t>& r
   rows = std::max(0LL, rows);
   const long long ctx_train = m.hp().ctx_train;
   std::vector<int> ctx(n_slots);
+  if (main_ctx > 0 && n_slots > 1) {  // a fixed first slot; the others share what is left
+    const long long first = std::min<long long>({main_ctx, ctx_train, rows}) / 256 * 256;
+    const long long rest = std::min(ctx_train, (rows - first) / (n_slots - 1)) / 256 * 256;
+    ctx[0] = (int)first;
+    for (int s = 1; s < n_slots; s++) ctx[s] = (int)rest;
+    for (int c : ctx)
+      if (c < 4096) throw std::runtime_error("not enough memory for " + std::to_string(n_slots) + " slots with a first slot of " +
+                                             std::to_string(main_ctx) + " tokens");
+    return ctx;
+  }
   long long sub = std::min<long long>(sub_ctx, ctx_train);
   if (n_slots > 1 && rows - (n_slots - 1) * sub < sub) sub = rows / n_slots;  // short memory: equal shares
   sub = sub / 256 * 256;

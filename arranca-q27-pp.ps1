@@ -1,18 +1,20 @@
-# Starts the q27 engine with the model at 8 bits (Q8_0, or Q6_K) split BY LAYERS over all the cards: one server, the
-# whole 262k context, vision on. It replaces both servers of arranca-q27.ps1 (main :8080 and subagents :8082): the
-# same API key and ports, so Qwen Code needs no config change (both ports share one queue).
+# Starts the q27 engine with the model at 8 bits (Q8_0, or Q6_K) split BY LAYERS over all the cards (or with the
+# hybrid split): one server, vision on. It replaces both servers of arranca-q27.ps1 (main :8080 and subagents :8082):
+# the same API key and ports, so Qwen Code needs no config change (both ports share the request slots).
 # Quality against the IQ3_S file of arranca-q27.ps1 (2026-12-01, 2040 positions, reference Q8_0): IQ3_S has a mean
 # KLD of 0.068 and the same top token in 92.6% of positions; Q6_K 0.0028 and 98.3%. Speed for one user (3 x RTX 5060
-# Ti): Q8_0 about 40 tok/s, Q6_K about 54 tok/s, against about 140 tok/s for IQ3_S on two cards.
+# Ti): Q8_0 about 34 tok/s (hybrid 49), Q6_K about 44 tok/s (hybrid 57-62), against about 130 tok/s for IQ3_S on two cards.
 # Usage:  powershell -File arranca-q27-pp.ps1                 ->  Q8_0 on http://127.0.0.1:8080 (and :8082)
 #         powershell -File arranca-q27-pp.ps1 -Quant Q6_K     ->  Q6_K (faster, almost the same quality)
 #         powershell -File arranca-q27-pp.ps1 -Port2 0        ->  port 8080 only
-#         powershell -File arranca-q27-pp.ps1 -Parallel 1     ->  one request at a time (as before)
+#         powershell -File arranca-q27-pp.ps1 -Parallel 1     ->  one request at a time, the whole context for it
 #         powershell -File arranca-q27-pp.ps1 -Split hybrid   ->  cards 0+1 in tensor parallel + card 2: about 1.5x faster
-# It serves -Parallel requests at the same time (default 2: the first gets the largest context that fits, the others
-# -SlotCtx each); they advance in one batched step. Q8_0 with vision, context of the first slot:
-#   -Split layer:  1 slot 262,144 | 2 slots 235,776 + 65,536 | 3 slots 155,136 + 2 x 65,536
-#   -Split hybrid: 1 slot 258,304 | 2 slots 179,712 + 65,536 | 3 slots 101,120 + 2 x 65,536
+# It serves several requests at the same time, in one batched step: a main session of -MainCtx tokens (180,224, what
+# Qwen Code is set to) and subagent slots that share the rest. Measured 2026-12-02, q8_0 KV, vision on:
+#   Q8_0 -Split layer:  180,224 + 2 x 52,992     Q8_0 -Split hybrid: 180,224 + 65,024 (2 slots)
+#   Q6_K -Split layer:  180,224 + 2 x 137,728    Q6_K -Split hybrid: 180,224 + 2 x 103,424
+# A request that does not fit a subagent slot waits for the main one. -MainCtx 0 -Parallel 2 gives the first slot the
+# largest context that fits (Q8_0 layer split: 235,776 + 65,536).
 # The API key is read when the script runs: -ApiKey, else $env:Q27_API_KEY, else QWEN_LOCAL_API_KEY from
 # ~\.qwen\.env (the key Qwen Code sends). It is never written to a file.
 param(
@@ -24,11 +26,14 @@ param(
   [string]$ApiKey = "",
   [string]$Effort = "medium",    # default reasoning effort: low, medium, xhigh
   [int]$Ctx = 0,                 # 0 = the largest context that fits (262144 with q8_0 KV)
-  [int]$Parallel = 2,            # requests served at the same time (1-4; both ports share them); 1 = one at a time
+  [int]$Parallel = 0,            # requests served at the same time (1-4; both ports share them); 1 = one at a time;
+                                 # 0 = 3 (a main session and 2 subagents); 2 for Q8_0 with -Split hybrid (less room)
+  [int]$MainCtx = 180224,        # context of the first slot (the main session; Qwen Code is set to 180,224); the other
+                                 # slots share the rest equally. 0 = the others get -SlotCtx each, the first the rest
   [ValidateSet("layer", "hybrid")]
   [string]$Split = "layer",      # hybrid: the first two cards in tensor parallel over 46 layers, the third 18 (about
                                  # 1.4x faster per step, less context: see docs\LAYER-SPLIT.md)
-  [int]$SlotCtx = 65536,         # context of each extra request slot (the first slot gets the rest)
+  [int]$SlotCtx = 65536,         # with -MainCtx 0: context of each extra request slot (the first slot gets the rest)
   [ValidateSet("q8_0", "f16")]
   [string]$Kv = "q8_0",
   [string]$Model = "",           # a GGUF by hand (else the -Quant file in qwen38_27\models\Qwen3.8-27B)
@@ -48,7 +53,8 @@ $dir = Join-Path $PSScriptRoot "..\qwen38_27\models\Qwen3.8-27B"
 $files = @{ "Q8_0" = "Qwen3.8-27B-Q8_0-mtp.gguf"; "Q6_K" = "Qwen3.8-27B-Q6_K-mtp.gguf"; "IQ3_S" = "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf" }
 if (-not $Model) { $Model = Join-Path $dir $files[$Quant] }
 if (-not $Mmproj) { $Mmproj = Join-Path $dir "mmproj-Qwen3.8-27B-BF16.gguf" }
-$Log = ".\arranque-q27-pp.log"
+New-Item -ItemType Directory -Force ".\logs" | Out-Null
+$Log = ".\logs\arranque-q27-pp.log"
 $Url = "http://127.0.0.1:$Port"
 foreach ($f in @($Exe, $Model)) {
   if (-not (Test-Path $f)) { Write-Host "MISSING: $f" -ForegroundColor Red; exit 1 }
@@ -75,7 +81,7 @@ if (-not $ApiKey) {
 $otros = @(Get-Process llama-server, q27_server -ErrorAction SilentlyContinue)
 if ($otros.Count -gt 0) {
   $otros | ForEach-Object { Write-Host "running: $($_.ProcessName) (PID $($_.Id))" -ForegroundColor Yellow }
-  $r = Read-Host "Stop it and start q27 (layer split, $Quant) instead? [y/N]"
+  $r = Read-Host "Stop it and start q27 ($Split split, $Quant) instead? [y/N]"
   if ($r -notmatch '^(y|yes|s|si)$') { Write-Host "Nothing changed." ; exit 1 }
   $otros | ForEach-Object { Stop-Process -Id $_.Id -Force }
   Start-Sleep -Seconds 3
@@ -103,7 +109,11 @@ if ($Split -eq "hybrid") {
 }
 if ($Layers) { $argumentos += @("--pp-layers", $Layers) }
 if ($Ctx -gt 0) { $argumentos += @("--ctx", "$Ctx") }
-if ($Parallel -gt 1) { $argumentos += @("--parallel", "$Parallel", "--sub-ctx", "$SlotCtx") }
+if ($Parallel -le 0) { $Parallel = if ($Split -eq "hybrid" -and $Quant -eq "Q8_0") { 2 } else { 3 } }
+if ($Parallel -gt 1) {
+  $argumentos += @("--parallel", "$Parallel")
+  if ($MainCtx -gt 0) { $argumentos += @("--main-ctx", "$MainCtx") } else { $argumentos += @("--sub-ctx", "$SlotCtx") }
+}
 $vis = "text only"
 if (-not $NoVision -and (Test-Path $Mmproj)) {
   $argumentos += @("--mmproj", (Resolve-Path $Mmproj).Path, "--image-min-tokens", "1024")
@@ -112,7 +122,7 @@ if (-not $NoVision -and (Test-Path $Mmproj)) {
 
 $env:Q27_API_KEY = $ApiKey   # the server reads the key from the environment, not from the command line
 $puertos = if ($Port2 -gt 0) { "$Url and :$Port2" } else { $Url }
-Write-Host "`nstarting q27 ($Quant, layer split over cards $Devices, KV $Kv, effort $Effort, $vis; key from $fuente) on $puertos; log: $Log" -ForegroundColor Cyan
+Write-Host "`nstarting q27 ($Quant, $Split split over cards $Devices, KV $Kv, effort $Effort, $vis; key from $fuente) on $puertos; log: $Log" -ForegroundColor Cyan
 $srv = Start-Process -FilePath $Exe -ArgumentList $argumentos -PassThru -NoNewWindow -RedirectStandardOutput $Log -RedirectStandardError "$Log.err"
 $listo = $false
 for ($i = 0; $i -lt 300; $i++) {   # about 35 s when the file is in the OS cache, 1-2 min cold

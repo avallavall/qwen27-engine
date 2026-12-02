@@ -51,8 +51,9 @@ function Find-ModelFile([string]$given, [string]$envName, [string]$file) {
 }
 $Modelo = Find-ModelFile $Model "Q27_MODEL" "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
 $Mmproj = Find-ModelFile $Mmproj "Q27_MMPROJ" "mmproj-Qwen3.8-27B-BF16.gguf"
-$Log    = ".\arranque-q27.log"
-$SubLog = ".\arranque-q27-sub.log"
+New-Item -ItemType Directory -Force ".\logs" | Out-Null
+$Log    = ".\logs\arranque-q27.log"
+$SubLog = ".\logs\arranque-q27-sub.log"
 $Url    = "http://127.0.0.1:$Port"
 $SubUrl = "http://127.0.0.1:$SubPort"
 
@@ -170,7 +171,7 @@ function Get-Vram {
 }
 
 # Compares the cards a server really took (VRAM grew by 1 GB or more since $antes) with the cards it was asked to use.
-# Prints the result and adds it to arranque-q27-cards.log, so every start leaves a record of the layout.
+# Prints the result and adds it to logs\arranque-q27-cards.log, so every start leaves a record of the layout.
 function Test-Cards([string]$nombre, [hashtable]$antes, [string]$pedidas) {
   $ahora = Get-Vram
   $reales = @($ahora.Keys | Where-Object { $ahora[$_] - $antes[$_] -ge 1024 } | Sort-Object)
@@ -178,7 +179,7 @@ function Test-Cards([string]$nombre, [hashtable]$antes, [string]$pedidas) {
   $linea = "$(Get-Date -Format s)  $nombre : asked cards $pedidas, VRAM grew on cards $($reales -join ',')"
   if (($reales -join ',') -eq ($esperadas -join ',')) { Write-Host "  OK  $linea" -ForegroundColor Green }
   else { $linea = "WRONG CARDS  $linea"; Write-Host "  $linea" -ForegroundColor Red }
-  Add-Content -Path ".\arranque-q27-cards.log" -Value $linea
+  Add-Content -Path ".\logs\arranque-q27-cards.log" -Value $linea
 }
 
 $env:Q27_API_KEY = $ApiKey   # the server reads the key from the environment, not from the command line
